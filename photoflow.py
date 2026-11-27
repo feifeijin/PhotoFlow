@@ -4266,7 +4266,7 @@ select{font:inherit;color:var(--text);background:var(--panel2);border:1px solid 
 .theme{font-size:16px;font-weight:600;margin-bottom:4px}
 .cap{white-space:pre-wrap;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;margin-top:10px;font-size:13px;user-select:text}
 @media (max-width:900px){.sug{grid-template-columns:1fr}}
-#pm{position:fixed;z-index:20;min-width:230px;background:rgba(36,36,36,.98);border:1px solid #3a3a3a;border-radius:9px;padding:5px;box-shadow:0 10px 30px rgba(0,0,0,.55);display:none;font-size:13px}
+#pm{position:fixed;z-index:60;min-width:230px;background:rgba(36,36,36,.98);border:1px solid #3a3a3a;border-radius:9px;padding:5px;box-shadow:0 10px 30px rgba(0,0,0,.55);display:none;font-size:13px}
 #pm .hd{padding:5px 10px 6px;color:var(--dim);font-size:11px;border-bottom:1px solid var(--line);margin-bottom:4px}
 #pm .it{padding:6px 10px;border-radius:5px;cursor:pointer}#pm .it:hover{background:#3478f6}
 #pm .sep{height:1px;background:var(--line);margin:4px 2px}
@@ -4393,6 +4393,7 @@ span.st-raw,span.st-editing,span.st-done{padding:0 5px;border-radius:3px;font-si
 #pk textarea{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;resize:vertical}
 #pk .tebox input{width:100%}
 #pk .tebox select{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:5px 8px;width:90px}
+.lbkeys{opacity:.55;margin:-2px 0 6px;font-size:11px}
 </style></head><body><div id="app"></div><div class="toast" id="toast"></div>
 <script>
 const $=(s,e=document)=>e.querySelector(s);
@@ -4403,7 +4404,10 @@ let tt;function toast(m,ms=2600){const t=$('#toast');t.textContent=m;t.classList
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const STATUS={cull:'To cull',picking:'Picked – copy',editing:'Editing',exporting:'Exporting',done:'Done'};
 let view='dash',dashFilter='active';
-function route(){const h=decodeURIComponent(location.hash.slice(1));if(h.startsWith('/shoot/')){const j=JUMP;JUMP=null;openShoot(h.slice(7),j);}else if(h.startsWith('/project/'))openProject(h.slice(9));else openDash();}
+function route(){
+  const od=app.querySelector('.dash');  // leaving a page: remember where you were
+  if(od&&view==='project'&&PRJ)saveScroll(PRJ.name,PTAB,od.scrollTop);else if(od&&view==='dash'){try{sessionStorage.setItem('pf_dashy',od.scrollTop);}catch(e){}}
+  const h=decodeURIComponent(location.hash.slice(1));if(h.startsWith('/shoot/')){const j=JUMP;JUMP=null;openShoot(h.slice(7),j);}else if(h.startsWith('/project/'))openProject(h.slice(9));else openDash();}
 let FEED={name:null,batches:[]};
 function feedCount(){return FEED.batches.reduce((a,b)=>a+b.sets.length,0);}
 function buildFeed(name,roll){
@@ -4416,6 +4420,7 @@ window.addEventListener('hashchange',route);
 
 /* ------------------------------------------------ dashboard */
 async function openDash(){
+  const wasHere=view==='dash',od=app.querySelector('.dash'),keepY=wasHere&&od?od.scrollTop:+(sessionStorage.getItem('pf_dashy')||0);
   view='dash';
   let d;try{d=await api('/api/shoots');}catch(e){app.innerHTML='<div class="wrap">'+esc(e.message)+'</div>';return;}
   const sh=d.shoots,sum=(f)=>sh.reduce((a,s)=>a+f(s),0);
@@ -4444,6 +4449,7 @@ async function openDash(){
     const b=e.target.closest('button');
     if(b){e.stopPropagation();api('/api/reveal',{shoot:r.dataset.n,which:b.dataset.w}).catch(err=>toast(err.message));return;}
     location.hash='#/shoot/'+encodeURIComponent(r.dataset.n);});
+  const dd=app.querySelector('.dash');if(dd){dd.scrollTop=keepY;dd.addEventListener('scroll',()=>{try{sessionStorage.setItem('pf_dashy',dd.scrollTop);}catch(e){}},{passive:true});}
 }
 let cardTimer;
 async function cardStatus(){
@@ -4462,7 +4468,8 @@ async function cardStatus(){
 /* ------------------------------------------------ projects */
 function pmenu(e,title,items){
   e.preventDefault();let m=$('#pm');if(!m){m=document.createElement('div');m.id='pm';document.body.appendChild(m);
-    document.addEventListener('mousedown',ev=>{if(!ev.target.closest('#pm'))m.style.display='none';});}
+    document.addEventListener('mousedown',ev=>{if(!ev.target.closest('#pm'))m.style.display='none';});
+    document.addEventListener('scroll',()=>{m.style.display='none';},true);}
   m.innerHTML=(title?`<div class="hd">${esc(title)}</div>`:'')+items.map((it,i)=>it?`<div class="it" data-i="${i}"><span>${esc(it[0])}</span></div>`:'<div class="sep"></div>').join('');
   m.style.display='block';
   m.style.left=Math.min(e.clientX,innerWidth-m.offsetWidth-8)+'px';m.style.top=Math.min(e.clientY,innerHeight-m.offsetHeight-8)+'px';
@@ -4491,6 +4498,7 @@ async function projStrip(){
 }
 const pthumb=(p,size='thumb')=>`/img?shoot=${encodeURIComponent(p.shoot)}&stem=${encodeURIComponent(p.stem)}&size=${size}`;
 async function openProject(name){
+  const od=view==='project'&&PRJ&&PRJ.name===name?app.querySelector('.dash'):null,keep=od?{t:PTAB,y:od.scrollTop}:null;  // re-draw after an action: stay where you are
   view='project';clearTimeout(aiTimer);
   let P;try{P=await api('/api/project?name='+encodeURIComponent(name));}catch(e){toast(e.message);location.hash='#/';return;}
   PRJ=P;AUTHOR=P.mode==='author';
@@ -4598,9 +4606,10 @@ async function openProject(name){
   $('#authmode').onchange=e=>{const on=e.target.checked;api('/api/project',{name:P.name,mode:on?'author':'factory'})
     .then(()=>{if(on&&PTAB==='ai')PTAB='queued';return openProject(P.name);}).then(()=>toast(on?'✍️ 作者模式':'作者模式 off')).catch(er=>toast(er.message));};
   buildFeed(P.name,P.roll);renderFeed();
-  const dash=app.querySelector('.dash'),sk='pf_rollscroll_'+P.name;
-  let st=0;dash.addEventListener('scroll',()=>{if(PTAB!=='roll')return;clearTimeout(st);st=setTimeout(()=>{try{localStorage.setItem(sk,dash.scrollTop);}catch(e){}},200);},{passive:true});
-  if(PTAB==='roll'&&!JUMPSET){const y=+(localStorage.getItem(sk)||0);if(y)setTimeout(()=>{dash.scrollTop=y;},60);}
+  const dash=app.querySelector('.dash');
+  let st=0;dash.addEventListener('scroll',()=>{clearTimeout(st);const t=PTAB,y=dash.scrollTop;st=setTimeout(()=>saveScroll(P.name,t,y),150);},{passive:true});
+  if(keep&&keep.t===PTAB)dash.scrollTop=keep.y;
+  else if(!JUMPSET){const y=savedScroll(P.name,PTAB);if(y!=null)dash.scrollTop=y;}
   app.querySelectorAll('#poolsel [data-pool]').forEach(b=>b.onclick=()=>{const v=b.dataset.pool;if(v===(P.pool||'all'))return;
     api('/api/project',{name:P.name,pool:v}).then(()=>{
       const clear=feedCount()&&confirm(`${v==='picked'?'之后只摇 Pick 过的照片。':'之后摇全部照片（Pick + 未标记）。'}\n要不要清空现在页面上摇过的组，马上按新的范围重新摇？\n（✅ 待修图发布 不受影响）`);
@@ -4608,7 +4617,7 @@ async function openProject(name){
     .then(()=>openProject(P.name)).catch(e=>toast(e.message));});
   $('#clearroll').onclick=()=>{if(!feedCount())return;if(confirm('Clear all shuffled sets from this page? (✅ 待修图发布 sets are not affected)'))
     api('/api/project',{name:P.name,clear_roll:1}).then(()=>{FEED.batches=[];try{localStorage.removeItem('pf_rollscroll_'+P.name);}catch(e){}renderFeed();toast('Cleared');}).catch(e=>toast(e.message));};
-  $('#aigo').onclick=()=>{if(confirm('AI 重新配组 uses tokens (roughly $0.1–0.3).'+(P.pool==='picked'?'\nOnly picked photos are used (🎲 filter).':'')+' Continue?'))api('/api/ai-suggest',{name:P.name}).then(a=>{setTab('ai');watchJob(a);aiPoll();}).catch(e=>toast(e.message));};
+  $('#aigo').onclick=()=>{if(confirm('AI 重新配组 uses tokens (roughly $0.1–0.3).'+(P.pool==='picked'?'\nOnly picked photos are used (🎲 filter).':'')+' Continue?'))api('/api/ai-suggest',{name:P.name}).then(a=>{watchJob(a);aiPoll();toast('🧠 AI 重新配组开始了 – 好了会通知你，新的组在 🧠 AI 推荐',4000);}).catch(e=>toast(e.message));};
   const ab=$('#aibatch');if(ab)ab.onclick=()=>batchDialog(P);
   const sp=$('#aistop');if(sp)sp.onclick=()=>api('/api/ai-stop',{}).then(()=>{toast('⏹ 已停下');aiPoll();}).catch(e=>toast(e.message));
   api('/api/usage?age=120').then(showUsage).catch(()=>{});
@@ -4619,9 +4628,16 @@ async function openProject(name){
 }
 let ROLLN=10,MORE_BUSY=false,MORE_OBS=null;
 let PRJ=null,PUPD=null,PTAB=(()=>{try{return localStorage.getItem('pf_ptab')||'roll';}catch(e){return 'roll';}})();
-function setTab(t){PTAB=t;try{localStorage.setItem('pf_ptab',t);}catch(e){}
+const scrollKey=(n,t)=>'pf_scroll_'+n+'_'+t;
+function saveScroll(n,t,y){try{localStorage.setItem(scrollKey(n,t),Math.round(y));}catch(e){}}
+function savedScroll(n,t){try{const v=localStorage.getItem(scrollKey(n,t))??(t==='roll'?localStorage.getItem('pf_rollscroll_'+n):null);return v==null?null:+v;}catch(e){return null;}}
+function setTab(t){const prev=PTAB,d=app.querySelector('.dash'),y=d?d.scrollTop:0;if(PRJ&&d&&prev!==t)saveScroll(PRJ.name,prev,y);
+  PTAB=t;try{localStorage.setItem('pf_ptab',t);}catch(e){}
   app.querySelectorAll('#ptabs [data-t]').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
   app.querySelectorAll('.pane').forEach(p=>p.style.display=p.dataset.p===t?'':'none');
+  if(PRJ&&d&&prev!==t){  // each tab comes back where you left it; first visit: tab bar stays at the top
+    const s=savedScroll(PRJ.name,t),tb=$('#ptabs'),top=tb&&tb.previousElementSibling?tb.previousElementSibling.getBoundingClientRect().bottom-d.getBoundingClientRect().top+y:0;
+    d.scrollTop=s!=null?s:(y>top?top:y);}
   if(t==='settings')loadTemplatePanel();
   if(t==='roll')setTimeout(()=>{const el=$('#more'),root=app.querySelector('.dash');if(el&&root&&el.getBoundingClientRect().top<root.clientHeight+1600)loadMore();},0);}
 function batchHTML(b,i){
@@ -4664,7 +4680,8 @@ let LB=null;
 function lightbox(photos,i,setId){
   LB={photos,i,setId};let el=$('#lb');
   if(!el){el=document.createElement('div');el.id='lb';document.body.appendChild(el);
-    el.addEventListener('click',e=>{if(e.target===el||e.target.classList.contains('lbx'))closeLB();
+    bindBackdrop(el,t=>t===el||t.classList.contains('lbmain')||t.classList.contains('lbstrip'),()=>closeLB());
+    el.addEventListener('click',e=>{if(e.target.classList.contains('lbx'))closeLB();
       const n=e.target.closest('[data-n]');if(n){LB.i=+n.dataset.n;drawLB();}
       if(e.target.classList.contains('lbp'))stepLB(-1);if(e.target.classList.contains('lbn'))stepLB(1);});
     el.addEventListener('contextmenu',e=>{const n=e.target.closest('[data-n]');if(!n&&!e.target.closest('.lbimg'))return;
@@ -4675,17 +4692,19 @@ function lightbox(photos,i,setId){
 }
 function drawLB(){
   const el=$('#lb'),p=LB.photos[LB.i],n=LB.photos.length;
-  el.innerHTML=`<button class="lbx" title="Close (Esc)">✕</button>
+  el.innerHTML=`<button class="lbx" title="Close (Esc · or click the dark background)">✕</button>
    <div class="lbmain"><button class="lbp" ${n<2?'disabled':''}>‹</button>
     <img class="lbimg" src="${pthumb(p,'preview')}" title="Right-click: open in Pixelmator…"><button class="lbn" ${n<2?'disabled':''}>›</button></div>
    <div class="lbinfo"><b>${LB.i+1} / ${n}</b> · ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${AUTHOR?'':` · ${p.score}/10${p.role?' · '+esc(p.role):''}`}</span>
     ${p.subject?`<div>${esc(p.subject)}</div>`:''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</div>
+   <div class="sub lbkeys">A / D 切换 · Esc 或点黑色背景关闭</div>
    <div class="lbstrip">${LB.photos.map((q,k)=>`<img data-n="${k}" class="${k===LB.i?'on':''}" src="${pthumb(q)}">`).join('')}</div>`;
 }
 function stepLB(d){if(!LB)return;LB.i=(LB.i+d+LB.photos.length)%LB.photos.length;drawLB();}
 function closeLB(){const el=$('#lb');if(el)el.style.display='none';LB=null;}
 window.addEventListener('keydown',e=>{if(!LB||$('#lb').style.display!=='flex')return;
-  const k=e.key;if(k==='Escape')closeLB();else if(k==='ArrowLeft')stepLB(-1);else if(k==='ArrowRight'||k===' ')stepLB(1);else return;
+  if(e.metaKey||e.ctrlKey||e.altKey||shown('#pm'))return;
+  const k=e.key.length===1?e.key.toLowerCase():e.key;if(k==='ArrowLeft'||k==='a')stepLB(-1);else if(k==='ArrowRight'||k==='d'||k===' ')stepLB(1);else return;
   e.preventDefault();e.stopImmediatePropagation();},true);
 function replaceSet(set){
   FEED.batches.forEach(b=>b.sets=b.sets.map(x=>x.id===set.id?set:x));
@@ -4695,7 +4714,7 @@ function replaceSet(set){
 }
 function editSet(id,op,photo){return api('/api/set-edit',{name:PRJ.name,set:id,op,photo}).then(s=>{replaceSet(s);return s;}).catch(e=>toast(e.message));}
 async function openPicker(id){
-  let el=$('#pk');if(!el){el=document.createElement('div');el.id='pk';document.body.appendChild(el);}
+  const el=pkEl();
   el.innerHTML='<div class="pkbox"><div class="sub">Loading…</div></div>';el.style.display='flex';
   let d;try{d=await api('/api/set-candidates',{name:PRJ.name,set:id});}catch(e){toast(e.message);el.style.display='none';return;}
   const so=d.set_o,fits=p=>!so||!p.o||p.o==='s'||p.o===so,other=so==='h'?'竖图':'横图';let all=false;
@@ -4706,10 +4725,10 @@ async function openPicker(id){
     ${so&&nOther?`<label class="sub"><input type="checkbox" id="pkall"> 也显示${other} (${nOther})</label>`:''}
     <input id="pkf" placeholder="filter: 富士山, 剪影, 1017…" style="margin-left:auto"><button id="pkx">Done</button></div><div class="pkgrid"></div></div>`;
   draw('');
-  $('#pkf').oninput=e=>draw(e.target.value.trim());
+  $('#pkf').oninput=e=>draw(e.target.value.trim());$('#pkf').focus();
   const pa=$('#pkall');if(pa)pa.onchange=()=>{all=pa.checked;draw($('#pkf').value.trim());};
   $('#pkx').onclick=()=>el.style.display='none';
-  el.onclick=async e=>{if(e.target===el){el.style.display='none';return;}const it=e.target.closest('.pkit');if(!it)return;
+  el.onclick=async e=>{const it=e.target.closest('.pkit');if(!it)return;
     const p=d.photos.find(x=>x.id===it.dataset.id),off=p&&!fits(p);
     const s=await editSet(id,'add',it.dataset.id);if(s){it.remove();d.photos=d.photos.filter(x=>x.id!==it.dataset.id);
       toast(off?`Added – 注意：这张是${p.o==='h'?'横图':'竖图'}，和这组方向不一样`:'Added',off?4000:2600);}};
@@ -4722,12 +4741,12 @@ function bindCards(root){
     const like=q('.like'),dis=q('.dislike');
     if(like)like.onclick=()=>api('/api/project',{name:P.name,keep_roll:id}).then(()=>{toast('Added to 待修图发布 – these photos won’t be shuffled for now');card.remove();dropFromFeed(id);
       const n=app.querySelector('#ptabs [data-t="queued"] .n');if(n)n.textContent=+n.textContent+1;}).catch(e=>toast(e.message));
-    if(q('.queue'))q('.queue').onclick=()=>upd({queue:id}).then(()=>toast('Added to 待修图发布'));
+    if(q('.queue'))q('.queue').onclick=()=>upd({queue:id}).then(()=>toast('已加入 ✅ 待修图发布'));
     if(q('.unqueue'))q('.unqueue').onclick=()=>{const st=(P.suggestions.find(x=>x.id===id)||{});const paid=st.source==='ai'||st.captioned;
       upd({unqueue:id}).then(()=>toast(paid?'Moved to 🧠 AI 推荐 – photos can be shuffled again':'Back in the 🎲 feed – photos can be shuffled again'));};
     if(q('.toready'))q('.toready').onclick=()=>{const st=Object.values((P.suggestions.find(x=>x.id===id)||{}).edit_state||{});
       if(st.some(x=>x!=='done')&&!confirm('Not every photo is finished yet. Move to 成图 anyway?'))return;
-      upd({to_ready:id}).then(()=>{setTab('ready');api('/api/ai').then(a=>toast(a.running&&a.mode==='card'?'Moved to 🖼 成图 · ✨ AI is writing the cover & info card text':'Moved to 🖼 成图',4000)).catch(()=>{});});};
+      upd({to_ready:id}).then(()=>{api('/api/ai').then(a=>toast(a.running&&a.mode==='card'?'已移到 🖼 成图 · ✨ AI 正在写封面和信息卡文字':'已移到 🖼 成图',4000)).catch(()=>{});});};
     if(q('.toqueued'))q('.toqueued').onclick=()=>upd({to_queued:id}).then(()=>toast('Back in ✅ 待修图发布'));
     if(q('.vers'))q('.vers').onclick=()=>openVersions(id);
     if(q('.trash'))q('.trash').onclick=()=>upd({trash:id}).then(()=>toast('Moved to 🗑 回收站 – restore it any time'));
@@ -4808,7 +4827,7 @@ function usageText(u){if(!u||!u.ok)return '';
   return `Claude 额度：5 小时 <b class="${u.session>=80?'warnc':''}">${Math.round(u.session)}%</b>${u.session_reset?`（${esc(u.session_reset)} 重置）`:''}${u.week!=null?` · 本周 <b class="${u.week>=80?'warnc':''}">${Math.round(u.week)}%</b>`:''}`;}
 function showUsage(u){const el=$('#usage');if(el)el.innerHTML=usageText(u);}
 async function batchDialog(P){
-  let el=$('#pk');if(!el){el=document.createElement('div');el.id='pk';document.body.appendChild(el);}
+  const el=pkEl();
   const w=+(localStorage.getItem('pf_batchw')||4),cap=localStorage.getItem('pf_cap')||'90',wcap=localStorage.getItem('pf_wcap')||'90';
   el.style.display='flex';el.innerHTML='<div class="pkbox" style="width:min(560px,94vw)"><div class="sub">Reading your Claude usage…</div></div>';
   let u={ok:false};try{u=await api('/api/usage?age=15');}catch(e){}
@@ -4824,8 +4843,8 @@ async function batchDialog(P){
     <div class="sub">越多越快：4 个 ≈ 快 4 倍。遇到 Claude「忙」会自动等一会再试。</div>
     <div class="sub" style="color:var(--edit)">跑的时候 Mac 会保持唤醒（屏幕可以关，别合盖，最好插电源）；其他 AI 功能要等它停下。</div>
     <div class="bar-row"><button id="bgo" class="primary">🔋 开始</button></div></div>`;
-  el.onclick=e=>{if(e.target===el)el.style.display='none';};
   el.querySelector('#bx').onclick=()=>el.style.display='none';
+  el.querySelector('#br').addEventListener('keydown',e=>{if(e.key==='Enter')el.querySelector('#bgo').click();});
   el.querySelector('#bgo').onclick=()=>{const workers=+el.querySelector('#bw').value,rounds=parseInt(el.querySelector('#br').value)||0;
     const c=u.ok?el.querySelector('#bc').value.trim():'',wc=u.ok?el.querySelector('#bwc').value.trim():'';
     localStorage.setItem('pf_batchw',workers);if(u.ok){localStorage.setItem('pf_cap',c);localStorage.setItem('pf_wcap',wc);}
@@ -4877,7 +4896,7 @@ function cropStyle(c,file){
 }
 async function openVersions(id){
   let el=$('#ver');if(!el){el=document.createElement('div');el.id='ver';document.body.appendChild(el);
-    el.addEventListener('click',e=>{if(e.target===el)el.style.display='none';});}
+    bindBackdrop(el,t=>t===el,()=>{el.style.display='none';});}
   el.style.display='flex';el.dataset.set=id;el.innerHTML='<div class="verbox"><div class="sub">Loading…</div></div>';
   let d;try{d=await api(`/api/versions?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(id)}`);}catch(e){toast(e.message);el.style.display='none';return;}
   drawVersions(el,id,d);
@@ -4970,7 +4989,8 @@ function drawVersions(el,id,d){
     b.disabled=false;b.textContent='📤 导出到发布文件夹';};
 }
 function openCropper(row,pl,crop,save){
-  let el=$('#crp');if(!el){el=document.createElement('div');el.id='crp';document.body.appendChild(el);}
+  let el=$('#crp');if(!el){el=document.createElement('div');el.id='crp';document.body.appendChild(el);
+    bindBackdrop(el,t=>t===el,()=>{const c=$('#crpcancel');if(c)c.click();});}
   el.style.display='flex';
   el.innerHTML=`<div class="crpbox"><div class="bar-row"><b>${esc(row.stem)} · ${pl.name} ${pl.label}</b><span class="sub">drag to move · drag the corner to resize</span>
     <button id="crpreset" style="margin-left:auto">Centre</button><button id="crpcancel">Cancel</button><button id="crpsave" class="primary">Save crop</button></div>
@@ -5167,6 +5187,7 @@ async function loadTemplatePanel(){
        <button id="tplsavejson">Save JSON</button></details>
    </div>
    <div class="tplprev"><div class="sub" id="tplprevmsg">${TPL.sample?'Rendering preview…':'No finished photo yet – export one photo of any set from Pixelmator to see a preview.'}</div><div id="tplimgs"></div></div>`;
+  {const m=box.querySelector('.msgs');if(m)m.scrollTop=m.scrollHeight;}  // newest message in view
   const setT=b=>api('/api/template-set',Object.assign({name:PRJ.name},b)).then(()=>{toast('Template saved');loadTemplatePanel();}).catch(e=>toast(e.message));
   box.querySelector('#tplsend').onclick=()=>{const m=box.querySelector('#tplmsg').value.trim();if(!m)return;
     api('/api/template-chat',{name:PRJ.name,message:m}).then(a=>{watchJob(a);aiPoll();loadTemplatePanel();}).catch(e=>toast(e.message));};
@@ -5243,7 +5264,7 @@ const rollLabel=()=>AUTHOR?'🎲 灵感':'🎲 摇一摇';
 async function authorNew(preset){
   if(preset){const intent=prompt('✍️ 这一篇你想说什么？\n一句话就好，比如「傍晚大家都不想回家」。它会写在卡片最上面，也是封面副标题的初稿。','');
     if(intent===null)return;return startAuthor(preset,intent);}
-  let el=$('#pk');if(!el){el=document.createElement('div');el.id='pk';document.body.appendChild(el);}
+  const el=pkEl();
   el.innerHTML='<div class="pkbox"><div class="sub">Loading…</div></div>';el.style.display='flex';
   let d;try{d=await api('/api/author-pool?name='+encodeURIComponent(PRJ.name));}catch(e){toast(e.message);el.style.display='none';return;}
   let only=d.photos.some(p=>p.picked),sel=null;
@@ -5261,8 +5282,9 @@ async function authorNew(preset){
   draw();
   el.querySelector('#anf').oninput=draw;
   el.querySelector('#anpk').onchange=e=>{only=e.target.checked;draw();};
-  el.querySelector('#anx').onclick=()=>el.style.display='none';
-  el.onclick=e=>{if(e.target===el){el.style.display='none';return;}const it=e.target.closest('.pkit');if(!it)return;
+  el.querySelector('#anx').onclick=()=>el._close();
+  el._close=()=>{const t=el.querySelector('#anint');if(t&&t.value.trim()&&!confirm('放弃这一篇？你写的那句话不会保存。'))return;el.style.display='none';};
+  el.onclick=e=>{const it=e.target.closest('.pkit');if(!it)return;
     sel=it.dataset.id;const p=d.photos.find(x=>x.id===sel);el.querySelectorAll('.pkit.on').forEach(x=>x.classList.remove('on'));it.classList.add('on');
     const pv=el.querySelector('#anprev');pv.src=pthumb(p,'preview');pv.style.display='';el.querySelector('#ango').disabled=false;
     el.querySelector('#anmsg').textContent=p.stem+' · '+p.shoot+(p.busy?' – 这张已经在另一组待修图里了':'');el.querySelector('#anint').focus();};
@@ -5277,7 +5299,7 @@ function startAuthor(photo,intent){
 /* your own words for a post – title, body, tags (and the sentence it is about) */
 function editText(id){
   const s=PRJ.suggestions.find(x=>x.id===id)||(PRJ.roll||[]).find(x=>x.id===id);if(!s)return;
-  let el=$('#pk');if(!el){el=document.createElement('div');el.id='pk';document.body.appendChild(el);}
+  const el=pkEl();
   el.style.display='flex';
   el.innerHTML=`<div class="pkbox tebox"><div class="bar-row"><b>✏️ 文案</b><span class="sub">你自己的话 · 导出时写进 小红书/…_caption.txt</span><button id="tex" style="margin-left:auto">Cancel</button><button id="tesave" class="primary">Save</button></div>
     ${s.source==='author'?`<label class="sub">这一篇想说的话</label><input id="te_int" value="${esc(s.intent||'')}">`:''}
@@ -5286,12 +5308,32 @@ function editText(id){
     <label class="sub">标签</label><input id="te_tags" value="${esc((s.tags||[]).join(' '))}" placeholder="#湘南101 #江之岛 …"></div>`;
   const n=()=>{const v=[...el.querySelector('#te_title').value].length;el.querySelector('#te_n').textContent=`${v}/20`;el.querySelector('#te_n').style.color=v>20?'#ff8a65':'';};
   n();el.querySelector('#te_title').oninput=n;
-  el.onclick=e=>{if(e.target===el)el.style.display='none';};
-  el.querySelector('#tex').onclick=()=>el.style.display='none';
+  const vals=()=>[...el.querySelectorAll('input,textarea')].map(x=>x.value).join('\u0001'),start=vals();
+  el._close=()=>{if(vals()!==start&&!confirm('文案还没保存，关掉会丢失修改。确定关闭吗？'))return;el.style.display='none';};
+  el.querySelector('#tex').onclick=()=>el._close();
+  el.querySelector('#te_cap').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();el.querySelector('#tesave').click();}});
+  el.querySelector('#te_title').focus();
   el.querySelector('#tesave').onclick=()=>{const b={name:PRJ.name,set:id,title:el.querySelector('#te_title').value,caption:el.querySelector('#te_cap').value,tags:el.querySelector('#te_tags').value};
     const i=el.querySelector('#te_int');if(i)b.intent=i.value;
     api('/api/set-text',b).then(s2=>{el.style.display='none';replaceSet(s2);toast('Saved');const vo=$('#ver');if(vo&&vo.style.display==='flex'&&vo.dataset.set===id)refreshVersions(id,true);}).catch(e=>toast(e.message));};
 }
+/* ------------------------------------------------ overlays: click the dark background or press Esc to close */
+function bindBackdrop(el,isBg,close){
+  if(el._bd)return;el._bd=true;let down=false;
+  el.addEventListener('mousedown',e=>{down=isBg(e.target);},true);   // only a click that also started on the background
+  el.addEventListener('click',e=>{const bg=down&&isBg(e.target);down=false;if(bg){e.stopPropagation();(el._close||close)();}},true);
+}
+function pkEl(){let el=$('#pk');if(!el){el=document.createElement('div');el.id='pk';document.body.appendChild(el);}
+  bindBackdrop(el,t=>t===el,()=>{el.style.display='none';});el._close=null;el.onclick=null;return el;}
+const shown=id=>{const x=$(id);return !!x&&!!x.style.display&&x.style.display!=='none';};
+window.addEventListener('keydown',e=>{if(e.key!=='Escape')return;
+  if(shown('#pm'))$('#pm').style.display='none';
+  else if(shown('#lb'))closeLB();
+  else if(shown('#crp')){const c=$('#crpcancel');if(c)c.click();}
+  else if(shown('#ver')){const v=$('#ver');(v._close||(()=>{v.style.display='none';}))();}
+  else if(shown('#pk')){const k=$('#pk');(k._close||(()=>{k.style.display='none';}))();}
+  else return;
+  e.preventDefault();e.stopImmediatePropagation();},true);
 function pickPost(P,pid){
   if(!P.posted.length){postPhotos(P.name,[pid],()=>openProject(P.name));return;}
   const list=P.posted.slice(0,15).map((x,i)=>`${i+1}. ${x.title||x.url||'(untitled)'} (${new Date(x.time*1000).toLocaleDateString()})`).join('\n');
