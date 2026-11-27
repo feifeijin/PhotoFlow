@@ -2861,7 +2861,7 @@ def export_set(name, set_id, platforms, post_no=""):
         d = os.path.join(folder, PLAT[pl]["name"])
         os.makedirs(d, exist_ok=True)
         if pl == "xhs":
-            for kind, fn in (("cover_3x4", "cover_3x4"), ("cover_9x16", "cover_9x16")):
+            for kind, fn in (("cover_3x4", "cover_3x4"),):  # the 9:16 is only the design frame – not exported
                 if kind in renders:
                     out = os.path.join(d, "%s_%s.jpg" % (prefix, fn))
                     png_to_jpeg(renders[kind], out)
@@ -4752,7 +4752,7 @@ async function loadCard(el,id,d){
   const preview=async()=>{read();const msg=box.querySelector('#cprevmsg');
     try{const out=await renderCards(CARD,rowsById,false);
       box.querySelector('#cprev').innerHTML='';
-      for(const [k,cv] of Object.entries(out)){const im=document.createElement('img');im.src=cv.toDataURL('image/jpeg',0.85);im.title=k;box.querySelector('#cprev').appendChild(im);}
+      for(const [k,cv] of Object.entries(out)){if(k==='cover_9x16')continue;const im=document.createElement('img');im.src=cv.toDataURL('image/jpeg',0.85);im.title=k;box.querySelector('#cprev').appendChild(im);}
       msg.textContent='Preview (low-res). Export renders at full resolution.'+fontNote();}
     catch(e){msg.textContent='⚠ '+e.message;}};
   CARD_PREVIEW=preview;
@@ -4780,7 +4780,7 @@ async function prepareCards(id,d,status){
   await saveCard(id,true);
   status('Rendering cover & info card at full resolution…');
   const out=await renderCards(CARD,Object.fromEntries(d.rows.map(r=>[r.id,r])),true);
-  for(const [kind,cv] of Object.entries(out)){
+  for(const [kind,cv] of Object.entries(out)){if(kind==='cover_9x16')continue;
     status(`Saving ${kind.replace('_',' ')}…`);
     const blob=await new Promise(ok=>cv.toBlob(ok,'image/png'));
     const r=await fetch(`/api/render-upload?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(id)}&kind=${kind}`,{method:'POST',body:blob});
