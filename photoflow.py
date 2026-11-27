@@ -2093,48 +2093,108 @@ def ai_suggest(name, k=3, mode="suggest"):
     return dict(AI)
 
 
-# ---- 🔋 use up the rest of the Claude Code limit: AI 重新配组 again and again until the limit is hit or you stop it
+# ---- 🔋 use up the rest of the Claude Code limit: AI 重新配组 in several parallel workers until the limit is hit
 BATCH_MAX = 300
-
-
-LIMIT_RE = re.compile(r"usage limit|limit reached|hit your limit|reached your limit|rate.?limit|quota|\b429\b|overloaded|"
-                      r"logged in|can't find the claude|resets? (at )?\d", re.I)
+# the limit is used up → stop everything
+HARD_RE = re.compile(r"usage limit|limit reached|hit your limit|reached your limit|weekly limit|resets? (at )?\d|quota|"
+                     r"logged in|can't find the claude", re.I)
+# too many at once → wait and try again
+SOFT_RE = re.compile(r"rate.?limit|\b429\b|\b529\b|overloaded|too many requests|took too long", re.I)
 
 
 def _limit_hit(msg):
-    return bool(LIMIT_RE.search(msg or ""))
+    return bool(HARD_RE.search(msg or ""))
 
 
-def ai_batch(name, rounds=BATCH_MAX, k=3):
+def _unscored(name):
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+    photos, _ = project_photos(proj)
+    return sum(1 for p in photos if not p["rejected"] and not p["posted"] and pool_ok(proj, p)
+               and p["id"] not in proj["scores"])
+
+
+def ai_batch(name, rounds=BATCH_MAX, workers=4, k=3):
     if AI["running"]:
         raise ValueError("AI is already working")
     rounds = max(1, min(BATCH_MAX, int(rounds or BATCH_MAX)))
-    AI.update(running=True, step="🔋 Round 1…", done=0, total=rounds, error=None, project=name, cost=0.0,
-              mode="batch", set=None, job=time.time(), prefix="🔋 1 · ", stop=False, made=0, rounds=0)
+    workers = max(1, min(8, int(workers or 4)))
+    AI.update(running=True, step="🔋 Starting %d at once…" % workers, done=0, total=rounds, error=None, project=name,
+              cost=0.0, mode="batch", set=None, job=time.time(), prefix="🔋 ×%d · " % workers, stop=False, made=0,
+              rounds=0, workers=workers)
+    st = {"started": 0, "done": 0, "made": 0, "fails": 0, "soft": 0, "why": ""}
+    lock = threading.Lock()
+
+    def prefix():
+        AI["prefix"] = "🔋 ×%d · %d rounds · %d new sets · $%.2f · " % (workers, st["done"], st["made"], AI["cost"])
+
+    def worker(n):
+        time.sleep(n * 4)  # start a few seconds apart
+        while True:
+            with lock:
+                if AI.get("stop") or st["why"] or st["started"] >= rounds:
+                    return
+                st["started"] += 1
+            try:
+                made = _suggest_work(name, k, "suggest") or 0
+                with lock:
+                    st["done"] += 1
+                    st["made"] += made
+                    st["fails"] = st["soft"] = 0
+                    AI.update(made=st["made"], rounds=st["done"], done=st["done"])
+                    prefix()
+            except Exception as e:
+                msg = str(e)
+                with lock:
+                    st["started"] -= 1  # this round didn't happen
+                    if _limit_hit(msg):
+                        st["why"] = "limit reached – " + msg[:160]
+                        return
+                    if SOFT_RE.search(msg):
+                        st["soft"] += 1
+                        if st["soft"] >= 4 * workers:
+                            st["why"] = "Claude keeps saying it's busy – " + msg[:160]
+                            return
+                        wait = min(180, 20 * st["soft"])
+                    else:
+                        st["fails"] += 1  # an odd answer – go on, give up after a few in a row
+                        if st["fails"] >= 2 + workers:
+                            st["why"] = "stopped after %d errors in a row – %s" % (st["fails"], msg[:160])
+                            return
+                        wait = 2
+                    AI["prefix"] = "🔋 ×%d · waiting %ds (Claude is busy) · " % (workers, wait) if wait > 2 else AI["prefix"]
+                for _ in range(wait):
+                    if AI.get("stop") or st["why"]:
+                        return
+                    time.sleep(1)
 
     def run():
-        made = done = fails = 0
-        why = ""
+        awake = None
         try:
-            while done < rounds and not AI.get("stop"):
-                AI["prefix"] = "🔋 %d · %d new sets · $%.2f · " % (done + 1, made, AI["cost"])
-                try:
-                    made += _suggest_work(name, k, "suggest") or 0
-                    fails = 0
-                except Exception as e:
-                    if _limit_hit(str(e)):
-                        why = "limit reached – " + str(e)[:160]
-                        break
-                    fails += 1  # an odd answer – try another round, give up after 3 in a row
-                    if fails >= 3:
-                        why = "stopped after 3 errors – " + str(e)[:160]
-                        break
-                done += 1
-                AI.update(made=made, rounds=done, done=done)
-            end = "stopped by you" if AI.get("stop") else why or "done"
-            AI["step"] = "🔋 %d round%s · %d new sets · $%.2f · %s" % (done, "" if done == 1 else "s", made, AI["cost"], end)
+            if sys.platform == "darwin" and shutil.which("caffeinate"):
+                awake = subprocess.Popen(["caffeinate", "-i", "-s"])  # keep the Mac awake while this runs
+        except Exception:
+            awake = None
+        try:
+            if _unscored(name):  # analyse new photos once, before the parallel rounds (so they aren't paid twice)
+                AI["prefix"] = "🔋 analysing new photos first · "
+                _suggest_work(name, k, "analyze")
+            prefix()
+            ts = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(workers)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        except Exception as e:
+            st["why"] = st["why"] or "stopped – " + str(e)[:160]
         finally:
-            AI.update(running=False, prefix="", stop=False, made=made, rounds=done)
+            end = "stopped by you" if AI.get("stop") else st["why"] or "done"
+            AI.update(step="🔋 %d round%s · %d new sets · $%.2f · %s" % (
+                st["done"], "" if st["done"] == 1 else "s", st["made"], AI["cost"], end),
+                running=False, prefix="", stop=False, made=st["made"], rounds=st["done"])
+            if awake:
+                awake.terminate()
 
     threading.Thread(target=run, daemon=True).start()
     return dict(AI)
@@ -3948,7 +4008,7 @@ class Handler(BaseHTTPRequestHandler):
             elif u == "/api/ai-caption":
                 self.json(ai_caption(body.get("name", ""), body.get("set", ""), str(body.get("post_no", "")).strip()[:10]))
             elif u == "/api/ai-batch":
-                self.json(ai_batch(body.get("name", ""), body.get("rounds") or BATCH_MAX))
+                self.json(ai_batch(body.get("name", ""), body.get("rounds") or BATCH_MAX, body.get("workers") or 4))
             elif u == "/api/ai-stop":
                 self.json(ai_stop())
             elif u == "/api/ai-suggest":
@@ -4221,6 +4281,7 @@ span.st-raw,span.st-editing,span.st-done{padding:0 5px;border-radius:3px;font-si
 #pk #anprev{height:110px;border-radius:4px}
 #pk textarea{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;resize:vertical}
 #pk .tebox input{width:100%}
+#pk .tebox select{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:5px 8px;width:90px}
 </style></head><body><div id="app"></div><div class="toast" id="toast"></div>
 <script>
 const $=(s,e=document)=>e.querySelector(s);
@@ -4437,8 +4498,7 @@ async function openProject(name){
   $('#clearroll').onclick=()=>{if(!feedCount())return;if(confirm('Clear all shuffled sets from this page? (✅ 待修图发布 sets are not affected)'))
     api('/api/project',{name:P.name,clear_roll:1}).then(()=>{FEED.batches=[];try{localStorage.removeItem('pf_rollscroll_'+P.name);}catch(e){}renderFeed();toast('Cleared');}).catch(e=>toast(e.message));};
   $('#aigo').onclick=()=>{if(confirm('AI 重新配组 uses tokens (roughly $0.1–0.3).'+(P.pool==='picked'?'\nOnly picked photos are used (🎲 filter).':'')+' Continue?'))api('/api/ai-suggest',{name:P.name}).then(a=>{setTab('ai');watchJob(a);aiPoll();}).catch(e=>toast(e.message));};
-  const ab=$('#aibatch');if(ab)ab.onclick=()=>{const v=prompt('🔋 用完这 5 小时里剩下的 Claude 额度\n\nAI 会一轮一轮地重新配组（每轮 3 组，大约 1–2 分钟），直到额度用完，或者你点 ⏹ 停下。新的组都放在 🧠 AI 推荐 里，永久保留。\n跑的时候，其他 AI 功能要等它停下才能用。\n\n最多跑几轮？（留空 = 跑到额度用完为止）','');
-    if(v===null)return;api('/api/ai-batch',{name:P.name,rounds:parseInt(v)||0}).then(a=>{watchJob(a);aiPoll();toast('🔋 开始了 – 你可以继续做别的，新的组会出现在 🧠 AI 推荐',4000);}).catch(e=>toast(e.message));};
+  const ab=$('#aibatch');if(ab)ab.onclick=()=>batchDialog(P);
   const sp=$('#aistop');if(sp)sp.onclick=()=>api('/api/ai-stop',{}).then(()=>toast('会在这一轮结束后停下')).catch(e=>toast(e.message));
   $('#aian').onclick=()=>api('/api/ai-suggest',{name:P.name,mode:'analyze'}).then(a=>{watchJob(a);aiPoll();}).catch(e=>toast(e.message));
   aiPoll(true);
@@ -4631,6 +4691,22 @@ async function pollJob(){
     :`${JOBNAME[job.mode]||'AI'} done${cost}`;
   notice(msg,job);
   if(document.hidden&&window.Notification&&Notification.permission==='granted')new Notification('PhotoFlow',{body:msg});
+}
+function batchDialog(P){
+  let el=$('#pk');if(!el){el=document.createElement('div');el.id='pk';document.body.appendChild(el);}
+  const w=+(localStorage.getItem('pf_batchw')||4);el.style.display='flex';
+  el.innerHTML=`<div class="pkbox tebox" style="width:min(560px,94vw)"><div class="bar-row"><b>🔋 用完剩余额度</b><button id="bx" style="margin-left:auto">Cancel</button></div>
+    <div class="sub">AI 会不停地重新配组（每轮 3 组），直到这 5 小时的额度用完，或者你点 ⏹ 停下。新的组都放在 🧠 AI 推荐，永久保留。</div>
+    <label class="sub">同时跑几个</label><select id="bw">${[1,2,3,4,5,6,7,8].map(n=>`<option ${n===w?'selected':''}>${n}</option>`).join('')}</select>
+    <div class="sub">越多越快：4 个 ≈ 快 4 倍。太多会被 Claude 限流——遇到「忙」会自动等一会再试，只有额度真正用完才停。</div>
+    <label class="sub">最多几轮（留空 = 跑到额度用完）</label><input id="br" placeholder="留空 = 跑到额度用完" inputmode="numeric">
+    <div class="sub" style="color:var(--edit)">⚠ 也会消耗每周额度——周额度用完后，这周其他 Claude 使用（包括和 Claude Code 对话）也会受限。<br>跑的时候 Mac 会保持唤醒（屏幕可以关，别合盖，最好插电源）；其他 AI 功能要等它停下。</div>
+    <div class="bar-row"><button id="bgo" class="primary">🔋 开始</button></div></div>`;
+  el.onclick=e=>{if(e.target===el)el.style.display='none';};
+  el.querySelector('#bx').onclick=()=>el.style.display='none';
+  el.querySelector('#bgo').onclick=()=>{const workers=+el.querySelector('#bw').value,rounds=parseInt(el.querySelector('#br').value)||0;
+    localStorage.setItem('pf_batchw',workers);el.style.display='none';
+    api('/api/ai-batch',{name:P.name,rounds,workers}).then(a=>{watchJob(a);aiPoll();toast(`🔋 开始了 – ${workers} 个同时跑，新的组会出现在 🧠 AI 推荐`,4000);}).catch(e=>toast(e.message));};
 }
 async function batchCount(){if(view!=='project'||!PRJ)return;
   try{const P2=await api('/api/project?name='+encodeURIComponent(PRJ.name));const t=app.querySelector('#ptabs [data-t="ai"] .n');
