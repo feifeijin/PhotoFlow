@@ -1941,142 +1941,148 @@ Write all text in Chinese. Reply with ONLY JSON:
 AI = {"running": False, "step": "", "done": 0, "total": 0, "error": None, "project": None, "cost": 0.0}
 
 
+def _suggest_work(name, k=3, mode="suggest"):
+    """One AI run: analyse new photos, then (mode "suggest") build k new sets. Returns how many sets were made."""
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+    brief = proj["brief"] or pname
+    photos, _ = project_photos(proj)
+    pool = [p for p in photos if not p["rejected"] and not p["posted"] and pool_ok(proj, p)]
+    if not pool:
+        raise RuntimeError("No unposted photos in this project" + (" (only picked photos are used – see 🎲 filter)"
+                                                                   if proj.get("pool") == "picked" else ""))
+    scores = dict(proj["scores"])
+    todo = [p for p in pool if p["id"] not in scores]
+    todo.sort(key=lambda p: (not p["picked"], -int(p["date"] or 0)))
+    todo = todo[:SCORE_MAX_RUN if mode == "analyze" else SCORE_AUTO]
+    batches = [todo[i:i + SCORE_BATCH] for i in range(0, len(todo), SCORE_BATCH)]
+    AI.update(total=len(batches) + (0 if mode == "analyze" else 1))
+    run_dir = os.path.join(CACHE, "ai", str(int(time.time())))
+    for bi, batch in enumerate(batches):
+        AI["step"] = AI.get("prefix", "") + "Analysing new photos (%d/%d)…" % (bi * SCORE_BATCH + len(batch), len(todo))
+        d = os.path.join(run_dir, "s%d" % bi)
+        tdir = os.path.join(d, "t")
+        os.makedirs(tdir, exist_ok=True)
+        ids = {}
+        for i, p in enumerate(batch):
+            fid = "p%03d" % i
+            if ai_image(p, 360, os.path.join(tdir, fid + ".jpg")):
+                ids[fid] = p
+        if not ids:
+            continue
+        if contact_sheet([(os.path.join(tdir, f + ".jpg"), f) for f in ids], os.path.join(d, "sheet.jpg")):
+            shutil.rmtree(tdir, ignore_errors=True)
+            source = ("sheet.jpg in the current directory is a contact sheet of %d photos; each photo's "
+                      "label (%s) is printed in yellow under it. Read it once." % (len(ids), ", ".join(ids)))
+        else:  # fallback: separate files
+            for f in ids:
+                os.replace(os.path.join(tdir, f + ".jpg"), os.path.join(d, f + ".jpg"))
+            source = "The current directory has %d photo previews: %s. Labels = file names without .jpg." % (
+                len(ids), ", ".join(f + ".jpg" for f in ids))
+        res, cost = claude_json(with_rules(SCORE_PROMPT.format(brief=brief, source=source), proj), d,
+                                model=SCORE_MODEL, effort="low")
+        AI["cost"] += cost or 0
+        for r in res.get("photos", []):
+            p = ids.get(str(r.get("id", "")).replace(".jpg", ""))
+            if p:
+                scores[p["id"]] = {"score": float(r.get("score") or 0), "subject": r.get("subject", ""),
+                                   "tags": [str(t) for t in (r.get("tags") or [])][:8],
+                                   "role": r.get("role", ""), "note": r.get("note", ""),
+                                   "model": SCORE_MODEL, "t": time.time()}
+        with PROJ_LOCK:  # save progress after every batch
+            pr = load_projects()
+            pr[pname]["scores"].update({p["id"]: scores[p["id"]] for p in ids.values() if p["id"] in scores})
+            save_projects(pr)
+        AI["done"] = bi + 1
+
+    if mode == "analyze":
+        with PROJ_LOCK:
+            pr = load_projects()
+            pr[pname].setdefault("runs", []).append({"time": time.time(), "mode": "analyze",
+                                                     "scored": len(todo), "cost": round(AI["cost"], 4)})
+            save_projects(pr)
+        AI.update(done=AI["total"], step="Analysed %d photos" % len(todo))
+        shutil.rmtree(run_dir, ignore_errors=True)
+        return
+    AI["step"] = AI.get("prefix", "") + "Building post ideas…"
+    used = {pid for s in proj["suggestions"] if not s.get("trashed") for pid in
+            (x["id"] for x in s["photos"])}
+    queued = queued_ids(proj)
+    cand = [p for p in pool if p["id"] in scores and p["id"] not in queued and scores[p["id"]]["score"] >= 6] or \
+           [p for p in pool if p["id"] in scores and p["id"] not in queued]
+    weight = {p["id"]: max(scores[p["id"]]["score"] - 4, 0.5) ** 2 * (1.4 if p["picked"] else 1)
+              * (0.4 if p["id"] in used else 1) for p in cand}
+    final, per_shoot = [], {}
+    while cand and len(final) < FINAL_POOL:  # weighted random, max 5 per shoot
+        p = _wpick(cand, [weight[c["id"]] for c in cand])
+        cand.remove(p)
+        if per_shoot.get(p["shoot"], 0) >= 5:
+            continue
+        final.append(p)
+        per_shoot[p["shoot"]] = per_shoot.get(p["shoot"], 0) + 1
+    if len(final) < 2:
+        raise RuntimeError("Not enough scored photos yet")
+    d = os.path.join(run_dir, "final")
+    os.makedirs(d, exist_ok=True)
+    ids, info = {}, []
+    for i, p in enumerate(final):
+        fid = "f%02d" % i
+        if ai_image(p, FINAL_PX, os.path.join(d, fid + ".jpg")):
+            ids[fid] = p
+            sc = scores[p["id"]]
+            info.append("- %s: %s, shoot \"%s\", %s, score %.0f, %s%s%s %s" % (
+                fid, {"h": "横图 landscape", "v": "竖图 portrait", "s": "方图 square"}.get(p.get("o"), "orientation unknown"),
+                p["shoot"], "picked" if p["picked"] else "not marked", sc["score"], sc.get("subject", ""),
+                (" [" + "、".join(sc.get("tags") or []) + "]") if sc.get("tags") else "",
+                (" role: " + sc["role"]) if sc.get("role") else "", sc.get("note", "")))
+    posted = "\n".join("- " + (x.get("title") or ", ".join(x["photos"])) for x in proj["posted"][-10:]) or "(none yet)"
+    res, cost = claude_json(with_rules(COMPOSE_PROMPT.format(brief=brief, n=len(ids), k=k,
+                                                  files=", ".join(f + ".jpg" for f in ids),
+                                                  info="\n".join(info), posted=posted), proj, True), d,
+                            model=COMPOSE_MODEL)
+    AI["cost"] += cost or 0
+    new = []
+    for post in res.get("posts", []):
+        ps = [ids[x.replace(".jpg", "")] for x in post.get("photos", []) if x.replace(".jpg", "") in ids]
+        so = set_orient(ps)
+        same = [q for q in ps if _compat(q.get("o"), so)]
+        if len(same) >= 2:  # keep one orientation per post
+            ps = same
+        if len(ps) < 2:
+            continue
+        edits = {ids[k2.replace(".jpg", "")]["id"]: v for k2, v in (post.get("edits") or {}).items()
+                 if k2.replace(".jpg", "") in ids}
+        new.append({
+            "id": "s%d%d" % (int(time.time()), len(new)), "time": time.time(),
+            "photos": [{"id": p["id"], "shoot": p["shoot"], "stem": p["stem"], "picked": p["picked"],
+                        "score": scores[p["id"]]["score"], "edit": edits.get(p["id"], "")} for p in ps],
+            "theme": post.get("theme", ""), "why": post.get("why", ""), "title": post.get("title", ""),
+            "caption": post.get("caption", ""), "tags": post.get("tags", []), "source": "ai",
+        })
+    if not new:
+        raise RuntimeError("Claude didn't return any usable sets")
+    with PROJ_LOCK:
+        pr = load_projects()
+        pr[pname]["suggestions"] = new + pr[pname]["suggestions"]  # keep every earlier set
+        pr[pname].setdefault("runs", []).append({"time": time.time(), "mode": "suggest",
+                                                 "scored": len(todo), "cost": round(AI["cost"], 4)})
+        save_projects(pr)
+    AI["done"] = AI["total"]
+    AI["step"] = "Done – %d new ideas" % len(new)
+    shutil.rmtree(run_dir, ignore_errors=True)
+    return len(new)
+
+
 def ai_suggest(name, k=3, mode="suggest"):
     if AI["running"]:
         raise ValueError("AI is already working")
     AI.update(running=True, step="Collecting photos…", done=0, total=0, error=None, project=name, cost=0.0,
-              mode=mode, set=None, job=time.time())
+              mode=mode, set=None, job=time.time(), prefix="", stop=False)
 
     def run():
         try:
-            with PROJ_LOCK:
-                pr = load_projects()
-                pname, proj = get_project(pr, name)
-            brief = proj["brief"] or pname
-            photos, _ = project_photos(proj)
-            pool = [p for p in photos if not p["rejected"] and not p["posted"] and pool_ok(proj, p)]
-            if not pool:
-                raise RuntimeError("No unposted photos in this project" + (" (only picked photos are used – see 🎲 filter)"
-                                                                           if proj.get("pool") == "picked" else ""))
-            scores = dict(proj["scores"])
-            todo = [p for p in pool if p["id"] not in scores]
-            todo.sort(key=lambda p: (not p["picked"], -int(p["date"] or 0)))
-            todo = todo[:SCORE_MAX_RUN if mode == "analyze" else SCORE_AUTO]
-            batches = [todo[i:i + SCORE_BATCH] for i in range(0, len(todo), SCORE_BATCH)]
-            AI.update(total=len(batches) + (0 if mode == "analyze" else 1))
-            run_dir = os.path.join(CACHE, "ai", str(int(time.time())))
-            for bi, batch in enumerate(batches):
-                AI["step"] = "Analysing new photos (%d/%d)…" % (bi * SCORE_BATCH + len(batch), len(todo))
-                d = os.path.join(run_dir, "s%d" % bi)
-                tdir = os.path.join(d, "t")
-                os.makedirs(tdir, exist_ok=True)
-                ids = {}
-                for i, p in enumerate(batch):
-                    fid = "p%03d" % i
-                    if ai_image(p, 360, os.path.join(tdir, fid + ".jpg")):
-                        ids[fid] = p
-                if not ids:
-                    continue
-                if contact_sheet([(os.path.join(tdir, f + ".jpg"), f) for f in ids], os.path.join(d, "sheet.jpg")):
-                    shutil.rmtree(tdir, ignore_errors=True)
-                    source = ("sheet.jpg in the current directory is a contact sheet of %d photos; each photo's "
-                              "label (%s) is printed in yellow under it. Read it once." % (len(ids), ", ".join(ids)))
-                else:  # fallback: separate files
-                    for f in ids:
-                        os.replace(os.path.join(tdir, f + ".jpg"), os.path.join(d, f + ".jpg"))
-                    source = "The current directory has %d photo previews: %s. Labels = file names without .jpg." % (
-                        len(ids), ", ".join(f + ".jpg" for f in ids))
-                res, cost = claude_json(with_rules(SCORE_PROMPT.format(brief=brief, source=source), proj), d,
-                                        model=SCORE_MODEL, effort="low")
-                AI["cost"] += cost or 0
-                for r in res.get("photos", []):
-                    p = ids.get(str(r.get("id", "")).replace(".jpg", ""))
-                    if p:
-                        scores[p["id"]] = {"score": float(r.get("score") or 0), "subject": r.get("subject", ""),
-                                           "tags": [str(t) for t in (r.get("tags") or [])][:8],
-                                           "role": r.get("role", ""), "note": r.get("note", ""),
-                                           "model": SCORE_MODEL, "t": time.time()}
-                with PROJ_LOCK:  # save progress after every batch
-                    pr = load_projects()
-                    pr[pname]["scores"].update({p["id"]: scores[p["id"]] for p in ids.values() if p["id"] in scores})
-                    save_projects(pr)
-                AI["done"] = bi + 1
-
-            if mode == "analyze":
-                with PROJ_LOCK:
-                    pr = load_projects()
-                    pr[pname].setdefault("runs", []).append({"time": time.time(), "mode": "analyze",
-                                                             "scored": len(todo), "cost": round(AI["cost"], 4)})
-                    save_projects(pr)
-                AI.update(done=AI["total"], step="Analysed %d photos" % len(todo))
-                shutil.rmtree(run_dir, ignore_errors=True)
-                return
-            AI["step"] = "Building post ideas…"
-            used = {pid for s in proj["suggestions"] if not s.get("trashed") for pid in
-                    (x["id"] for x in s["photos"])}
-            queued = queued_ids(proj)
-            cand = [p for p in pool if p["id"] in scores and p["id"] not in queued and scores[p["id"]]["score"] >= 6] or \
-                   [p for p in pool if p["id"] in scores and p["id"] not in queued]
-            weight = {p["id"]: max(scores[p["id"]]["score"] - 4, 0.5) ** 2 * (1.4 if p["picked"] else 1)
-                      * (0.4 if p["id"] in used else 1) for p in cand}
-            final, per_shoot = [], {}
-            while cand and len(final) < FINAL_POOL:  # weighted random, max 5 per shoot
-                p = _wpick(cand, [weight[c["id"]] for c in cand])
-                cand.remove(p)
-                if per_shoot.get(p["shoot"], 0) >= 5:
-                    continue
-                final.append(p)
-                per_shoot[p["shoot"]] = per_shoot.get(p["shoot"], 0) + 1
-            if len(final) < 2:
-                raise RuntimeError("Not enough scored photos yet")
-            d = os.path.join(run_dir, "final")
-            os.makedirs(d, exist_ok=True)
-            ids, info = {}, []
-            for i, p in enumerate(final):
-                fid = "f%02d" % i
-                if ai_image(p, FINAL_PX, os.path.join(d, fid + ".jpg")):
-                    ids[fid] = p
-                    sc = scores[p["id"]]
-                    info.append("- %s: %s, shoot \"%s\", %s, score %.0f, %s%s%s %s" % (
-                        fid, {"h": "横图 landscape", "v": "竖图 portrait", "s": "方图 square"}.get(p.get("o"), "orientation unknown"),
-                        p["shoot"], "picked" if p["picked"] else "not marked", sc["score"], sc.get("subject", ""),
-                        (" [" + "、".join(sc.get("tags") or []) + "]") if sc.get("tags") else "",
-                        (" role: " + sc["role"]) if sc.get("role") else "", sc.get("note", "")))
-            posted = "\n".join("- " + (x.get("title") or ", ".join(x["photos"])) for x in proj["posted"][-10:]) or "(none yet)"
-            res, cost = claude_json(with_rules(COMPOSE_PROMPT.format(brief=brief, n=len(ids), k=k,
-                                                          files=", ".join(f + ".jpg" for f in ids),
-                                                          info="\n".join(info), posted=posted), proj, True), d,
-                                    model=COMPOSE_MODEL)
-            AI["cost"] += cost or 0
-            new = []
-            for post in res.get("posts", []):
-                ps = [ids[x.replace(".jpg", "")] for x in post.get("photos", []) if x.replace(".jpg", "") in ids]
-                so = set_orient(ps)
-                same = [q for q in ps if _compat(q.get("o"), so)]
-                if len(same) >= 2:  # keep one orientation per post
-                    ps = same
-                if len(ps) < 2:
-                    continue
-                edits = {ids[k2.replace(".jpg", "")]["id"]: v for k2, v in (post.get("edits") or {}).items()
-                         if k2.replace(".jpg", "") in ids}
-                new.append({
-                    "id": "s%d%d" % (int(time.time()), len(new)), "time": time.time(),
-                    "photos": [{"id": p["id"], "shoot": p["shoot"], "stem": p["stem"], "picked": p["picked"],
-                                "score": scores[p["id"]]["score"], "edit": edits.get(p["id"], "")} for p in ps],
-                    "theme": post.get("theme", ""), "why": post.get("why", ""), "title": post.get("title", ""),
-                    "caption": post.get("caption", ""), "tags": post.get("tags", []), "source": "ai",
-                })
-            if not new:
-                raise RuntimeError("Claude didn't return any usable sets")
-            with PROJ_LOCK:
-                pr = load_projects()
-                pr[pname]["suggestions"] = new + pr[pname]["suggestions"]  # keep every earlier set
-                pr[pname].setdefault("runs", []).append({"time": time.time(), "mode": "suggest",
-                                                         "scored": len(todo), "cost": round(AI["cost"], 4)})
-                save_projects(pr)
-            AI["done"] = AI["total"]
-            AI["step"] = "Done – %d new ideas" % len(new)
-            shutil.rmtree(run_dir, ignore_errors=True)
+            _suggest_work(name, k, mode)
         except Exception as e:
             AI["error"] = str(e)
             AI["step"] = "Error"
@@ -2084,6 +2090,60 @@ def ai_suggest(name, k=3, mode="suggest"):
             AI["running"] = False
 
     threading.Thread(target=run, daemon=True).start()
+    return dict(AI)
+
+
+# ---- 🔋 use up the rest of the Claude Code limit: AI 重新配组 again and again until the limit is hit or you stop it
+BATCH_MAX = 300
+
+
+LIMIT_RE = re.compile(r"usage limit|limit reached|hit your limit|reached your limit|rate.?limit|quota|\b429\b|overloaded|"
+                      r"logged in|can't find the claude|resets? (at )?\d", re.I)
+
+
+def _limit_hit(msg):
+    return bool(LIMIT_RE.search(msg or ""))
+
+
+def ai_batch(name, rounds=BATCH_MAX, k=3):
+    if AI["running"]:
+        raise ValueError("AI is already working")
+    rounds = max(1, min(BATCH_MAX, int(rounds or BATCH_MAX)))
+    AI.update(running=True, step="🔋 Round 1…", done=0, total=rounds, error=None, project=name, cost=0.0,
+              mode="batch", set=None, job=time.time(), prefix="🔋 1 · ", stop=False, made=0, rounds=0)
+
+    def run():
+        made = done = fails = 0
+        why = ""
+        try:
+            while done < rounds and not AI.get("stop"):
+                AI["prefix"] = "🔋 %d · %d new sets · $%.2f · " % (done + 1, made, AI["cost"])
+                try:
+                    made += _suggest_work(name, k, "suggest") or 0
+                    fails = 0
+                except Exception as e:
+                    if _limit_hit(str(e)):
+                        why = "limit reached – " + str(e)[:160]
+                        break
+                    fails += 1  # an odd answer – try another round, give up after 3 in a row
+                    if fails >= 3:
+                        why = "stopped after 3 errors – " + str(e)[:160]
+                        break
+                done += 1
+                AI.update(made=made, rounds=done, done=done)
+            end = "stopped by you" if AI.get("stop") else why or "done"
+            AI["step"] = "🔋 %d round%s · %d new sets · $%.2f · %s" % (done, "" if done == 1 else "s", made, AI["cost"], end)
+        finally:
+            AI.update(running=False, prefix="", stop=False, made=made, rounds=done)
+
+    threading.Thread(target=run, daemon=True).start()
+    return dict(AI)
+
+
+def ai_stop():
+    if AI["running"] and AI.get("mode") == "batch":
+        AI["stop"] = True
+        AI["prefix"] = "⏹ stopping after this round · " + AI.get("prefix", "")
     return dict(AI)
 
 
@@ -3887,6 +3947,10 @@ class Handler(BaseHTTPRequestHandler):
                                   [str(f) for f in body.get("fields") or []][:12] or None, bool(body.get("auto"))))
             elif u == "/api/ai-caption":
                 self.json(ai_caption(body.get("name", ""), body.get("set", ""), str(body.get("post_no", "")).strip()[:10]))
+            elif u == "/api/ai-batch":
+                self.json(ai_batch(body.get("name", ""), body.get("rounds") or BATCH_MAX))
+            elif u == "/api/ai-stop":
+                self.json(ai_stop())
             elif u == "/api/ai-suggest":
                 self.json(ai_suggest(body.get("name", ""), int(body.get("k", 3)),
                                      "analyze" if body.get("mode") == "analyze" else "suggest"))
@@ -4275,6 +4339,7 @@ async function openProject(name){
    </div>
    <div class="bar-row">
     ${AUTHOR?'<button id="authnew" class="primary">✍️ 新的一篇 · 从一张照片开始</button>':''}<button id="aigo" ${AUTHOR?'style="display:none"':''} title="AI looks at a random batch of good photos and builds new sets">🧠 AI 重新配组</button>
+    <button id="aibatch" ${AUTHOR?'style="display:none"':''} title="Keep running 🧠 AI 重新配组 until this 5-hour Claude limit is used up (or you stop it)">🔋 用完剩余额度</button><button id="aistop" style="display:none">⏹ 停下</button>
     <button id="aian" ${AUTHOR?'style="display:none"':''} ${c.pool-c.scored?'':'disabled'}>🔍 Analyse more photos (${Math.min(P.batch_max,c.pool-c.scored)} of ${c.pool-c.scored} left)</button><span id="aist" class="sub"></span></div>
    ${AUTHOR?'<div class="sub" style="margin-top:6px">✍️ 作者模式：每一篇从你选的一张照片和一句你想说的话开始，其余照片由你来挑。分数和 AI 配组都藏起来了；AI 只在你需要时帮你找照片，或者写机位、时间、交通这些信息。🎲 灵感 = 随手翻翻你忘掉的照片。</div>':''}
    <div class="sub" style="margin-top:6px${AUTHOR?';display:none':''}">🎲 摇一摇: just scroll down – more sets load by themselves, built on this Mac from the saved analysis (no AI, no cost). 👍 saves a set and teaches it what you like; 👎 never shows that combination again. ✍️ asks AI for a caption only for sets you keep.${P.runs.length?'<br>Recent AI runs: '+P.runs.map(r=>`${new Date(r.time*1000).toLocaleDateString()} ${r.mode||'suggest'}${r.scored?' '+r.scored+' new':''} · $${(r.cost||0).toFixed(2)}`).join(' · '):''}</div>
@@ -4372,6 +4437,9 @@ async function openProject(name){
   $('#clearroll').onclick=()=>{if(!feedCount())return;if(confirm('Clear all shuffled sets from this page? (✅ 待修图发布 sets are not affected)'))
     api('/api/project',{name:P.name,clear_roll:1}).then(()=>{FEED.batches=[];try{localStorage.removeItem('pf_rollscroll_'+P.name);}catch(e){}renderFeed();toast('Cleared');}).catch(e=>toast(e.message));};
   $('#aigo').onclick=()=>{if(confirm('AI 重新配组 uses tokens (roughly $0.1–0.3).'+(P.pool==='picked'?'\nOnly picked photos are used (🎲 filter).':'')+' Continue?'))api('/api/ai-suggest',{name:P.name}).then(a=>{setTab('ai');watchJob(a);aiPoll();}).catch(e=>toast(e.message));};
+  const ab=$('#aibatch');if(ab)ab.onclick=()=>{const v=prompt('🔋 用完这 5 小时里剩下的 Claude 额度\n\nAI 会一轮一轮地重新配组（每轮 3 组，大约 1–2 分钟），直到额度用完，或者你点 ⏹ 停下。新的组都放在 🧠 AI 推荐 里，永久保留。\n跑的时候，其他 AI 功能要等它停下才能用。\n\n最多跑几轮？（留空 = 跑到额度用完为止）','');
+    if(v===null)return;api('/api/ai-batch',{name:P.name,rounds:parseInt(v)||0}).then(a=>{watchJob(a);aiPoll();toast('🔋 开始了 – 你可以继续做别的，新的组会出现在 🧠 AI 推荐',4000);}).catch(e=>toast(e.message));};
+  const sp=$('#aistop');if(sp)sp.onclick=()=>api('/api/ai-stop',{}).then(()=>toast('会在这一轮结束后停下')).catch(e=>toast(e.message));
   $('#aian').onclick=()=>api('/api/ai-suggest',{name:P.name,mode:'analyze'}).then(a=>{watchJob(a);aiPoll();}).catch(e=>toast(e.message));
   aiPoll(true);
   markBusy();
@@ -4528,13 +4596,14 @@ async function aiPoll(first){
   clearTimeout(aiTimer);const el=$('#aist'),b=$('#aigo');if(!el||view!=='project')return;
   let a;try{a=await api('/api/ai');}catch(e){return;}
   b.disabled=a.running;const b2=$('#aian');if(b2&&a.running)b2.disabled=true;
+  const bb=$('#aibatch');if(bb)bb.disabled=a.running;const sp=$('#aistop');if(sp)sp.style.display=a.running&&a.mode==='batch'?'':'none';
   app.querySelectorAll('.write').forEach(w=>w.disabled=a.running);
   el.textContent=a.running?a.step:a.error?'⚠ '+a.error:(first===true?'':a.step+(a.cost?` · $${a.cost.toFixed(2)}`:''));
   const ts=$('#tabst');if(ts)ts.innerHTML=a.running?'<span class="spin sm"></span> '+esc(a.step):'';
   if(a.running){aiTimer=setTimeout(aiPoll,1500);watchJob(a);}
 }
 let AIJOB=null,JOBT=null,JUMPSET=null;
-const JOBNAME={card:'✨ 封面 & 信息卡文字',template:'🎨 模板',fill:'🧠 AI 补全',caption:'✍️ 文案',suggest:'🧠 AI 重新配组',analyze:'🔍 照片分析'};
+const JOBNAME={batch:'🔋 用完额度',card:'✨ 封面 & 信息卡文字',template:'🎨 模板',fill:'🧠 AI 补全',caption:'✍️ 文案',suggest:'🧠 AI 重新配组',analyze:'🔍 照片分析'};
 function watchJob(a){
   if(!a||!a.running)return;
   if(!AIJOB||AIJOB.job!==a.job){AIJOB={job:a.job,mode:a.mode,set:a.set,project:a.project};markBusy();}
@@ -4542,7 +4611,8 @@ function watchJob(a){
 }
 async function pollJob(){
   if(!AIJOB)return;let a;try{a=await api('/api/ai');}catch(e){JOBT=setTimeout(pollJob,3000);return;}
-  if(a.running&&a.job===AIJOB.job){markBusy(a.step);JOBT=setTimeout(pollJob,1500);return;}
+  if(a.running&&a.job===AIJOB.job){markBusy(a.step);if(AIJOB.mode==='batch'&&a.rounds!==AIJOB.rounds){AIJOB.rounds=a.rounds;batchCount();}
+    JOBT=setTimeout(pollJob,1500);return;}
   const job=AIJOB;AIJOB=null;markBusy();
   if(a.error&&a.job===job.job){notice(`⚠ ${JOBNAME[job.mode]||'AI'} failed: ${a.error}`,job);if(job.set)refreshVersions(job.set,true,true);return;}
   // refresh what changed – in place, without jumping
@@ -4555,12 +4625,16 @@ async function pollJob(){
   const cost=a.cost?` · $${a.cost.toFixed(2)}`:'';
   const msg=job.mode==='fill'?`${JOBNAME.fill} done – ${a.step.replace(/^AI 补全 done – /,'')}${cost}`
     :job.mode==='caption'?`${JOBNAME.caption} ready${cost}`
+    :job.mode==='batch'?a.step
     :job.mode==='card'?`${JOBNAME.card} ready – check the yellow fields${cost}`
     :job.mode==='suggest'?`${JOBNAME.suggest} done – new sets in 🧠 AI 推荐${cost}`
     :`${JOBNAME[job.mode]||'AI'} done${cost}`;
   notice(msg,job);
   if(document.hidden&&window.Notification&&Notification.permission==='granted')new Notification('PhotoFlow',{body:msg});
 }
+async function batchCount(){if(view!=='project'||!PRJ)return;
+  try{const P2=await api('/api/project?name='+encodeURIComponent(PRJ.name));const t=app.querySelector('#ptabs [data-t="ai"] .n');
+    if(t)t.textContent=P2.suggestions.filter(x=>x.status!=='queued'&&x.status!=='ready').length;}catch(e){}}
 function markBusy(step){
   app.querySelectorAll('.sug.busy').forEach(c=>{if(!AIJOB||c.dataset.id!==AIJOB.set){c.classList.remove('busy');const l=c.querySelector('.busyl');if(l)l.remove();}});
   if(!AIJOB||!AIJOB.set)return;
@@ -4572,7 +4646,7 @@ function markBusy(step){
 function notice(text,job){
   let box=$('#notices');if(!box){box=document.createElement('div');box.id='notices';document.body.appendChild(box);}
   const n=document.createElement('div');n.className='notice';
-  n.innerHTML=`<span>${esc(text)}</span>${job&&(job.set||job.mode==='suggest')?'<button class="primary go">查看 →</button>':''}<button class="x">✕</button>`;
+  n.innerHTML=`<span>${esc(text)}</span>${job&&(job.set||job.mode==='suggest'||job.mode==='batch')?'<button class="primary go">查看 →</button>':''}<button class="x">✕</button>`;
   box.appendChild(n);
   const close=()=>n.remove();n.querySelector('.x').onclick=close;
   const go=n.querySelector('.go');if(go)go.onclick=()=>{close();goToSet(job);};
