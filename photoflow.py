@@ -1360,27 +1360,7 @@ def _tiff_gps(b, base):
 
 
 def exif_gps(path):
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    ck = (path, st.st_mtime, st.st_size)
-    if ck in _GPS:
-        return _GPS[ck]
-    r = None
-    try:
-        with open(path, "rb") as f:
-            b = f.read(512 * 1024)
-        if b[:2] == b"\xff\xd8":
-            i = b.find(b"Exif\0\0")
-            if 0 < i < 65536:
-                r = _tiff_gps(b, i + 6)
-        elif b[:2] in (b"II", b"MM"):
-            r = _tiff_gps(b, 0)
-    except Exception:
-        r = None
-    _GPS[ck] = r
-    return r
+    return _exif_basic(path).get("gps")
 
 
 def photo_gps(shoot, files):
@@ -1391,6 +1371,132 @@ def photo_gps(shoot, files):
             if g:
                 return g
     return None
+
+
+# ---- orientation (横图 / 竖图) as shot: EXIF size + rotation, read together with GPS (one file read)
+_EXB = {}
+
+
+def _tiff_orient(b, base):
+    e = "<" if b[base:base + 2] == b"II" else ">"
+    u16 = lambda o: struct.unpack(e + "H", b[base + o:base + o + 2])[0]
+    u32 = lambda o: struct.unpack(e + "I", b[base + o:base + o + 4])[0]
+
+    def ent(ifd):
+        for k in range(u16(ifd)):
+            p = ifd + 2 + k * 12
+            yield u16(p), u16(p + 2), p + 8
+    val = lambda t, vp: u16(vp) if t == 3 else u32(vp)
+    o, w, h, ex = 1, 0, 0, None
+    for tag, t, vp in ent(u32(4)):
+        if tag == 0x0112:
+            o = val(t, vp)
+        elif tag == 0x8769:
+            ex = u32(vp)
+    if ex:
+        for tag, t, vp in ent(ex):
+            if tag == 0xA002:
+                w = val(t, vp)
+            elif tag == 0xA003:
+                h = val(t, vp)
+    return o, w, h
+
+
+def _orient_code(o, w, h):
+    if not (w and h):
+        w, h = 3, 2  # camera sensors are 3:2 landscape unless the file says otherwise
+    if o in (5, 6, 7, 8):
+        w, h = h, w
+    return "s" if max(w, h) / min(w, h) < 1.05 else ("h" if w > h else "v")
+
+
+def _exif_basic(path):
+    """{'gps': (lat, lon) | None, 'o': 'h' | 'v' | 's'} from the first 512 KB of a JPEG / TIFF-based RAW."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    ck = (path, st.st_mtime, st.st_size)
+    if ck in _EXB:
+        return _EXB[ck]
+    r = {}
+    try:
+        with open(path, "rb") as f:
+            b = f.read(512 * 1024)
+        base = -1
+        if b[:2] == b"\xff\xd8":
+            i = b.find(b"Exif\0\0")
+            base = i + 6 if 0 < i < 65536 else -1
+        elif b[:2] in (b"II", b"MM"):
+            base = 0
+        if base >= 0:
+            try:
+                r["gps"] = _tiff_gps(b, base)
+            except Exception:
+                pass
+            try:
+                r["o"] = _orient_code(*_tiff_orient(b, base))
+            except Exception:
+                pass
+    except Exception:
+        pass
+    _EXB[ck] = r
+    return r
+
+
+def photo_orient(shoot, files):
+    d = os.path.join(IMPORT, shoot)
+    for f in sorted(files, key=lambda x: os.path.splitext(x)[1].lower() not in RAW_EXT):
+        if os.path.splitext(f)[1].lower() in (".jpg", ".jpeg", ".arw", ".dng", ".nef", ".cr2", ".tif", ".tiff"):
+            o = _exif_basic(os.path.join(d, f)).get("o")
+            if o:
+                return o
+    return ""
+
+
+_LI = {}
+
+
+def _shoot_files(shoot):
+    d = os.path.join(IMPORT, shoot)
+    try:
+        m = os.stat(d).st_mtime
+    except OSError:
+        return {}
+    c = _LI.get(d)
+    if not c or c[0] != m:
+        c = _LI[d] = (m, list_images(d))
+    return c[1]
+
+
+def orient_of(shoot, stem):
+    return photo_orient(shoot, _shoot_files(shoot).get(stem) or [])
+
+
+def with_orient(sets):
+    for s in sets:
+        for p in s.get("photos", []):
+            if not p.get("o"):
+                p["o"] = orient_of(p["shoot"], p["stem"])
+    return sets
+
+
+def _compat(o, so):
+    """Square or unknown photos fit any set; otherwise landscape only with landscape, portrait with portrait."""
+    return not o or not so or o == "s" or so == "s" or o == so
+
+
+def set_orient(photos):
+    for p in photos:
+        o = p.get("o") or orient_of(p["shoot"], p["stem"])
+        if o in ("h", "v"):
+            return o
+    return ""
+
+
+def pool_ok(proj, p):
+    return p["picked"] or proj.get("pool") != "picked"
+
 
 
 def in_area(g, area):
@@ -1439,7 +1545,7 @@ def project_photos(proj):
             info["photos"] += 1
             out.append({"id": pid, "shoot": shoot, "stem": stem, "date": date_of(shoot),
                         "picked": stem in picks or k in work, "rejected": stem in rejects and k not in work,
-                        "posted": pid in posted, "gps": g, "why": why})
+                        "posted": pid in posted, "gps": g, "why": why, "o": photo_orient(shoot, files)})
     return out, shoots
 
 
@@ -1450,6 +1556,9 @@ def project_summary(name):
     photos, shoots = project_photos(proj)
     scores = proj["scores"]
     pool = [p for p in photos if not p["rejected"] and not p["posted"]]
+    queued = queued_ids(proj)
+    shufflable = [p for p in pool if p["id"] in scores and scores[p["id"]].get("score", 0) >= ROLL_MIN_SCORE
+                  and p["id"] not in queued]
     rows = [s for s in shoots.values() if s["match"] or s["gps_in"]]
     rows.sort(key=lambda s: date_of(s["name"]), reverse=True)
     others = sorted((s["name"] for s in shoots.values() if not (s["match"] or s["gps_in"])),
@@ -1462,14 +1571,16 @@ def project_summary(name):
         "shoots": rows, "other_shoots": others,
         "counts": {"photos": len(photos), "pool": len(pool), "picked": sum(p["picked"] for p in pool),
                    "scored": sum(1 for p in pool if p["id"] in scores),
-                   "with_gps": sum(1 for p in photos if p["gps"]), "posted": len(proj["posted"])},
-        "suggestions": with_edit_state(live_suggestions(proj, skipped, posted_ids)),
-        "trash": sorted([dict(x, paid=is_paid(x)) for x in proj["suggestions"] if x.get("trashed")],
-                        key=lambda x: -x["trashed"]),
+                   "with_gps": sum(1 for p in photos if p["gps"]), "posted": len(proj["posted"]),
+                   "shuffle_picked": sum(1 for p in shufflable if p["picked"]), "shuffle_all": len(shufflable)},
+        "pool": proj.get("pool", "all"),
+        "suggestions": with_orient(with_edit_state(live_suggestions(proj, skipped, posted_ids))),
+        "trash": with_orient(sorted([dict(x, paid=is_paid(x)) for x in proj["suggestions"] if x.get("trashed")],
+                                    key=lambda x: -x["trashed"])),
         "posted": proj["posted"][::-1],
         "claude": CLAUDE_BIN,
         "runs": proj.get("runs", [])[-5:][::-1],
-        "roll": [x for x in proj.get("roll", []) if not any(p["id"] in posted_ids for p in x["photos"])],
+        "roll": with_orient([x for x in proj.get("roll", []) if not any(p["id"] in posted_ids for p in x["photos"])]),
         "since_keep": proj.get("rolls_since_keep", 0),
         "auto": SCORE_AUTO, "batch_max": SCORE_MAX_RUN,
     }
@@ -1584,6 +1695,8 @@ def project_update(name, body):
             proj["set_min"], proj["set_max"] = lo, max(lo, min(9, int(body.get("set_max") or proj.get("set_max") or 5)))
         if "brief" in body:
             proj["brief"] = str(body["brief"])[:2000]
+        if body.get("pool") in ("picked", "all"):
+            proj["pool"] = body["pool"]
         if "post" in body or "photos" in body:  # mark a suggestion or some photos as posted
             sug = next((s for s in proj["suggestions"] if s["id"] == body.get("post")), None)
             ids = [p["id"] for p in sug["photos"]] if sug else [str(x) for x in body.get("photos", [])]
@@ -1645,6 +1758,11 @@ def project_update(name, body):
                     raise ValueError("AI-made sets are kept forever – they stay in the bin")
                 proj["suggestions"].remove(x)
         save_projects(pr)
+    if body.get("to_ready"):  # ✨ fill the cover & info card text right away (once, only empty fields)
+        try:
+            ai_card(name, body["to_ready"], auto=True)
+        except Exception as e:
+            print("auto card text:", e)
     return project_summary(name)
 
 
@@ -1804,7 +1922,8 @@ Previously posted sets (don't repeat the same idea):
 Read ALL the images in one turn (parallel Read calls). Then propose {k} different post ideas. Each post is a set of 3 to 5 photos that work
 together (a shared colour, light, place, story, rhythm or contrast); order them as they'd appear.
 Prefer photos the photographer picked, but include an unpicked one when it's clearly strong.
-Each photo can be used in at most one idea.
+Each photo can be used in at most one idea. All photos in one post must have the same orientation:
+all 横图 (landscape) or all 竖图 (portrait) – a 方图 (square) fits either.
 
 Write all text in Chinese. Reply with ONLY JSON:
 {{"posts": [{{
@@ -1833,9 +1952,10 @@ def ai_suggest(name, k=3, mode="suggest"):
                 pname, proj = get_project(pr, name)
             brief = proj["brief"] or pname
             photos, _ = project_photos(proj)
-            pool = [p for p in photos if not p["rejected"] and not p["posted"]]
+            pool = [p for p in photos if not p["rejected"] and not p["posted"] and pool_ok(proj, p)]
             if not pool:
-                raise RuntimeError("No unposted photos in this project")
+                raise RuntimeError("No unposted photos in this project" + (" (only picked photos are used – see 🎲 filter)"
+                                                                           if proj.get("pool") == "picked" else ""))
             scores = dict(proj["scores"])
             todo = [p for p in pool if p["id"] not in scores]
             todo.sort(key=lambda p: (not p["picked"], -int(p["date"] or 0)))
@@ -1915,8 +2035,9 @@ def ai_suggest(name, k=3, mode="suggest"):
                 if ai_image(p, FINAL_PX, os.path.join(d, fid + ".jpg")):
                     ids[fid] = p
                     sc = scores[p["id"]]
-                    info.append("- %s: shoot \"%s\", %s, score %.0f, %s%s%s %s" % (
-                        fid, p["shoot"], "picked" if p["picked"] else "not marked", sc["score"], sc.get("subject", ""),
+                    info.append("- %s: %s, shoot \"%s\", %s, score %.0f, %s%s%s %s" % (
+                        fid, {"h": "横图 landscape", "v": "竖图 portrait", "s": "方图 square"}.get(p.get("o"), "orientation unknown"),
+                        p["shoot"], "picked" if p["picked"] else "not marked", sc["score"], sc.get("subject", ""),
                         (" [" + "、".join(sc.get("tags") or []) + "]") if sc.get("tags") else "",
                         (" role: " + sc["role"]) if sc.get("role") else "", sc.get("note", "")))
             posted = "\n".join("- " + (x.get("title") or ", ".join(x["photos"])) for x in proj["posted"][-10:]) or "(none yet)"
@@ -1928,6 +2049,10 @@ def ai_suggest(name, k=3, mode="suggest"):
             new = []
             for post in res.get("posts", []):
                 ps = [ids[x.replace(".jpg", "")] for x in post.get("photos", []) if x.replace(".jpg", "") in ids]
+                so = set_orient(ps)
+                same = [q for q in ps if _compat(q.get("o"), so)]
+                if len(same) >= 2:  # keep one orientation per post
+                    ps = same
                 if len(ps) < 2:
                     continue
                 edits = {ids[k2.replace(".jpg", "")]["id"]: v for k2, v in (post.get("edits") or {}).items()
@@ -2029,9 +2154,11 @@ def local_roll(name, n=3, where="top"):
     photos, _ = project_photos(proj)
     scores = proj["scores"]
     elig = [p for p in photos if not p["rejected"] and not p["posted"] and p["id"] in scores
-            and scores[p["id"]].get("score", 0) >= ROLL_MIN_SCORE]
+            and scores[p["id"]].get("score", 0) >= ROLL_MIN_SCORE and pool_ok(proj, p)]
     if len(elig) < 2:
-        raise ValueError("Not enough analysed photos yet – press “Analyse more photos” first")
+        raise ValueError("Pick 过、并且已经分析过的照片不够 – 切到「全部」，或者先 🔍 Analyse more photos"
+                         if proj.get("pool") == "picked" else
+                         "Not enough analysed photos yet – press “Analyse more photos” first")
     prefs = proj.get("prefs", {})
     disliked = set(proj.get("disliked", []))
     seen = dict(proj.get("seen", {}))
@@ -2067,9 +2194,11 @@ def local_roll(name, n=3, where="top"):
             sizes = list(range(lo, hi + 1))
             size = _rnd.choices(sizes, weights=[1 / (1 + 0.4 * i) for i in range(len(sizes))])[0]
             members = [hero]
+            so = hero.get("o") if hero.get("o") in ("h", "v") else ""
             for _ in range(size - 1):
                 ref = tags(hero)
-                cands = [c for c in pool if c not in members and not any(_near_dup(c, m) for m in members)]
+                cands = [c for c in pool if c not in members and not any(_near_dup(c, m) for m in members)
+                         and _compat(c.get("o"), so)]
                 ws = []
                 for c in cands:
                     shared = sum(0.4 if t in GENERIC_TAGS else 1 for t in tags(c) & ref)
@@ -2082,6 +2211,8 @@ def local_roll(name, n=3, where="top"):
                 c = _wpick(cands, ws)
                 if c:
                     members.append(c)
+                    if not so and c.get("o") in ("h", "v"):
+                        so = c["o"]
             if len(members) >= 2 and _combo_key(m["id"] for m in members) not in disliked:
                 break
         else:
@@ -2105,7 +2236,7 @@ def local_roll(name, n=3, where="top"):
             "photos": [{"id": m["id"], "shoot": m["shoot"], "stem": m["stem"], "picked": m["picked"],
                         "score": scores[m["id"]].get("score", 0), "edit": scores[m["id"]].get("note", ""),
                         "subject": scores[m["id"]].get("subject", ""), "tags": sorted(tags(m)),
-                        "role": scores[m["id"]].get("role", "")} for m in members],
+                        "role": scores[m["id"]].get("role", ""), "o": m.get("o", "")} for m in members],
         })
     with PROJ_LOCK:
         pr = load_projects()
@@ -2235,12 +2366,14 @@ def _find_set(proj, set_id):
 def _photo_entry(p, sc, auto=False):
     return {"id": p["id"], "shoot": p["shoot"], "stem": p["stem"], "picked": p["picked"],
             "score": sc.get("score", 0), "edit": sc.get("note", ""), "subject": sc.get("subject", ""),
-            "tags": sorted(derived_tags(sc)), "role": sc.get("role", ""), "auto": auto}
+            "tags": sorted(derived_tags(sc)), "role": sc.get("role", ""), "auto": auto, "o": p.get("o", "")}
 
 
-def _candidates(proj, s, limit=None):
-    """Analysed, unposted, unrejected photos not in this set or another queued set, ranked by fit with the set."""
+def _candidates(proj, s, limit=None, orient=True):
+    """Analysed, unposted, unrejected photos not in this set or another queued set, ranked by fit with the set.
+    orient: only photos with the set's orientation (横图 / 竖图)."""
     photos, _ = project_photos(proj)
+    so = set_orient([x for x in s["photos"] if not x.get("auto")] or s["photos"]) if orient else ""
     scores = proj["scores"]
     inset = {x["id"] for x in s["photos"]}
     queued = queued_ids(proj) - inset
@@ -2252,6 +2385,8 @@ def _candidates(proj, s, limit=None):
     out = []
     for p in photos:
         if p["id"] in inset or p["id"] in queued or p["rejected"] or p["posted"] or p["id"] not in scores:
+            continue
+        if not pool_ok(proj, p) or not _compat(p.get("o"), so):
             continue
         if any(_near_dup(p, x) for x in s["photos"]):
             continue
@@ -2298,7 +2433,7 @@ def set_edit(name, set_id, op, photo=None, n=None):
                     x["auto"] = False
         elif op == "add":
             if photo not in {x["id"] for x in s["photos"]}:
-                p = next((c for c, _, _ in _candidates(proj, s) if c["id"] == photo), None)
+                p = next((c for c, _, _ in _candidates(proj, s, orient=False) if c["id"] == photo), None)
                 if not p:
                     raise KeyError("That photo can't be added (posted, rejected or queued elsewhere?)")
                 s["photos"].append(_photo_entry(p, scores[photo]))
@@ -2318,7 +2453,7 @@ def set_edit(name, set_id, op, photo=None, n=None):
             raise ValueError("unknown op")
         _retheme(s, scores)
         save_projects(pr)
-        return s
+        return with_orient([s])[0]
 
 
 def set_candidates(name, set_id, limit=60):
@@ -2328,7 +2463,11 @@ def set_candidates(name, set_id, limit=60):
     s = _find_set(proj, set_id)
     if not s:
         raise KeyError("This set is gone – shuffle again")
-    return [_photo_entry(p, sc) for p, sc, _ in _candidates(proj, s, limit)]
+    so = set_orient([x for x in s["photos"] if not x.get("auto")] or s["photos"])
+    pool = _candidates(proj, s, orient=False)
+    fit = [r for r in pool if _compat(r[0].get("o"), so)][:limit]
+    other = [r for r in pool if not _compat(r[0].get("o"), so)][:limit]
+    return {"photos": [_photo_entry(p, sc) for p, sc, _ in fit + other], "set_o": so}
 
 
 
@@ -2673,6 +2812,29 @@ def render_version(src, out, crop=None, size=None):
     os.replace(tmp, out)
 
 
+def _jpeg_upright(path):
+    try:
+        with open(path, "rb") as f:
+            b = f.read(256 * 1024)
+        if b[:2] != b"\xff\xd8":
+            return False
+        i = b.find(b"Exif\0\0")
+        return not (0 < i < 65536) or _tiff_orient(b, i + 6)[0] in (0, 1)
+    except Exception:
+        return False
+
+
+def export_version(src, out, crop=None, size=None):
+    """A JPEG that needs no crop is copied exactly as it is (no second compression); anything else is rendered."""
+    if not crop and os.path.splitext(src)[1].lower() in (".jpg", ".jpeg") and _jpeg_upright(src):
+        tmp = out + ".part.jpg"
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, out)
+        return "copy"
+    render_version(src, out, crop, size)
+    return "render"
+
+
 def _post_prefix(pname, post_no):
     m = re.match(r"^(.*?)(\d+)$", pname)
     if post_no:
@@ -2693,7 +2855,7 @@ def export_set(name, set_id, platforms, post_no=""):
     title = (s.get("title") or s.get("theme") or "").replace("/", "-").strip()[:40]
     folder = os.path.join(DISTRIBUTE, ("%s %s" % (prefix, title)).strip() if post_no else
                           ("%s %s %s" % (time.strftime("%Y%m%d"), prefix, title)).strip())
-    done, missing = [], []
+    done, missing, copied = [], [], 0
     renders = {k: v for k, v in (s.get("renders") or {}).items() if v and os.path.exists(v)}
     for pl in platforms:
         d = os.path.join(folder, PLAT[pl]["name"])
@@ -2711,11 +2873,12 @@ def export_set(name, set_id, platforms, post_no=""):
                 missing.append("%s %s" % (PLAT[pl]["name"], r["stem"]))
                 continue
             out = os.path.join(d, "%s_%02d_%s.jpg" % (prefix, i, tag))
-            render_version(c["file"], out, c.get("crop") if c["mode"] == "crop" else None, c.get("size"))
+            how = export_version(c["file"], out, c.get("crop") if c["mode"] == "crop" else None, c.get("size"))
+            copied += how == "copy"
             done.append(out)
         if pl == "xhs" and "info_3x4" in renders:
             out = os.path.join(d, "%s_info_card_3x4.jpg" % prefix)
-            png_to_jpeg(renders["info_3x4"], out)
+            png_to_jpeg(renders["info_3x4"], out, 98)
             done.append(out)
         if pl == "xhs" and (s.get("caption") or s.get("title")):
             with open(os.path.join(d, "%s_caption.txt" % prefix), "w", encoding="utf-8") as f:
@@ -2731,7 +2894,7 @@ def export_set(name, set_id, platforms, post_no=""):
             save_projects(pr)
     if sys.platform == "darwin" and done:
         subprocess.Popen(["open", folder])
-    return {"folder": rel(folder), "files": len(done), "missing": missing}
+    return {"folder": rel(folder), "files": len(done), "missing": missing, "copied": copied}
 
 
 def file_thumb(relpath, px=700):
@@ -2915,7 +3078,9 @@ def card_content(name, set_id):
     if not secs.get("器材"):
         secs["器材"] = gear_text(s["photos"])
     c["sections"] = secs
+    c.setdefault("ai", {})
     return {"content": c, "template": t, "project": pname, "set_title": s.get("title", ""), "set_theme": s.get("theme", ""),
+            "ai_tried": bool(s.get("card_ai_t")), "status": s.get("status", ""),
             "renders": {k: bool(v and os.path.exists(v)) for k, v in (s.get("renders") or {}).items()}}
 
 
@@ -2929,6 +3094,8 @@ def save_card(name, set_id, content=None, template=None):
         if content is not None:
             keep = {k: content.get(k) for k in ("no", "subtitle", "card_title", "cover_photo")}
             keep["sections"] = {str(k): str(v)[:2000] for k, v in (content.get("sections") or {}).items()}
+            ai = content.get("ai") if isinstance(content.get("ai"), dict) else (s.get("card") or {}).get("ai", {})
+            keep["ai"] = {str(k): str(v)[:2000] for k, v in ai.items()}
             s["card"] = keep
             if keep.get("no"):
                 s["post_no"] = str(keep["no"])
@@ -2970,17 +3137,17 @@ def save_render(name, set_id, kind, data):
 SRGB_ICC = "/System/Library/ColorSync/Profiles/sRGB Profile.icc"
 
 
-def png_to_jpeg(src, out):
+def png_to_jpeg(src, out, quality=97):
     tmp = out + ".part.jpg"
     if MAGICK:
         cmd = [MAGICK, src, "-alpha", "off"]
         if os.path.exists(SRGB_ICC):
             cmd += ["-profile", SRGB_ICC]
-        cmd += ["-quality", "97", "-sampling-factor", "4:4:4", tmp]
+        cmd += ["-quality", str(quality), "-sampling-factor", "4:4:4", tmp]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if r.returncode != 0:
             raise RuntimeError("ImageMagick: " + r.stderr[-300:])
-    elif not sips(src, tmp, ["-s", "format", "jpeg", "-s", "formatOptions", "97"]):
+    elif not sips(src, tmp, ["-s", "format", "jpeg", "-s", "formatOptions", str(quality)]):
         raise RuntimeError("sips failed")
     os.replace(tmp, out)
 
@@ -3157,6 +3324,251 @@ def ai_template(name, message):
     return dict(AI)
 
 
+
+
+# ---------------------------------------------------------------- ✨ AI writes the cover & info card text
+def sun_times(day, lat, lon):
+    """Sunrise / sunset for a date (NOAA approximation, about ±1 min), as local datetimes of this Mac."""
+    import datetime as _dt
+    n = day.timetuple().tm_yday
+    g = 2 * math.pi / 365 * (n - 1 + 0.5)
+    eqt = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g) - 0.014615 * math.cos(2 * g)
+                    - 0.040849 * math.sin(2 * g))
+    decl = (0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g) - 0.006758 * math.cos(2 * g)
+            + 0.000907 * math.sin(2 * g) - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
+    la = math.radians(lat)
+    cosha = math.cos(math.radians(90.833)) / (math.cos(la) * math.cos(decl)) - math.tan(la) * math.tan(decl)
+    if abs(cosha) > 1:
+        return None
+    ha = math.degrees(math.acos(cosha))
+    base = _dt.datetime(day.year, day.month, day.day, tzinfo=_dt.timezone.utc)
+    loc = lambda m: (base + _dt.timedelta(minutes=m)).astimezone()
+    return loc(720 - 4 * (lon + ha) - eqt), loc(720 - 4 * (lon - ha) - eqt)
+
+
+def _raw_src(p):
+    imgs = _shoot_files(p["shoot"]).get(p["stem"]) or []
+    if not imgs:
+        return None
+    raw = next((f for f in imgs if os.path.splitext(f)[1].lower() in RAW_EXT), imgs[0])
+    return os.path.join(IMPORT, p["shoot"], raw)
+
+
+def card_facts(proj, s):
+    """Facts for the info card, from the files only: capture time (EXIF), GPS, sunset for that day and place."""
+    import datetime as _dt
+    marks = "①②③④⑤⑥⑦⑧⑨"
+    area = proj.get("area")
+    centre = ((area[0] + area[1]) / 2, (area[2] + area[3]) / 2) if area else None
+    rows, per_day = [], {}
+    for i, p in enumerate(s["photos"]):
+        src = _raw_src(p)
+        x = exif_info(src) if src else {}
+        g = exif_gps(src) if src else None
+        taken = None
+        try:
+            taken = _dt.datetime.strptime(str(x.get("taken", ""))[:19], "%Y:%m:%d %H:%M:%S")
+        except ValueError:
+            pass
+        where = g or centre
+        sun = sun_times(taken.date(), *where) if taken and where else None
+        if taken:
+            d = per_day.setdefault(taken.date(), {"times": [], "sunset": sun[1] if sun else None})
+            d["times"].append(taken)
+        rows.append({"mark": marks[i] if i < len(marks) else str(i + 1), "p": p, "taken": taken, "gps": g,
+                     "sunset": sun[1] if sun else None})
+    # line 1 of 时间, computed (never written by the AI)
+    lines = []
+    for day in sorted(per_day):
+        d = per_day[day]
+        ts = sorted(d["times"])
+        rng = ts[0].strftime("%H:%M") + ("–" + ts[-1].strftime("%H:%M") if ts[-1] - ts[0] >= _dt.timedelta(minutes=2) else "")
+        sunset = ("日落 %s · " % d["sunset"].strftime("%H:%M")) if d["sunset"] else ""
+        lines.append(("%d/%d " % (day.month, day.day) if len(per_day) > 1 else "") + sunset + "拍摄 " + rng)
+    return rows, "\n".join(lines)
+
+
+CARD_PROMPT = """You write the text for a photographer's 小红书 cover and info card (the last image of the post).
+Project: {brief}
+
+The post uses {n} photos, in this order: {files} (images in the current directory – Read them all in one turn,
+parallel Read calls). Facts from the files (use them as they are; never invent numbers, times or settings):
+{facts}
+
+Already written for this post (stay consistent with it):
+{known}
+
+Write in Chinese. Fill ONLY these fields:
+{want}
+
+Field rules:
+- subtitle: one short line for the cover (about 8–16 字): the feeling of this post, in the voice of the series' past
+  subtitles. No place name, no date, no number.
+- card_title: 「<地名+场景> · 拍摄信息」 – the place from the shoot folder name / GPS, plus the scene.
+- 机位: one line per photo, starting with ①②③… in photo order: where it was taken from and which way it looks /
+  what is in frame. Only what the photo, the folder name or GPS shows; if unsure keep it general.
+- 时间: ONE practical tip only (when to arrive, what the light/clouds do after sunset…), based on the times in Facts.
+  It is printed after the computed line「{time_line}」.
+- 交通: 1–2 short lines: nearest station and line, and the walk. From general knowledge of the place – keep it
+  plain and don't add details you aren't sure of (the photographer checks it).
+- other sections: write what the section name asks for, 1–3 short lines.
+- cover: the id of the best cover photo for a text cover (cleanest sky / most empty space at the top; usually the first).
+- title / caption / tags: the 小红书 post, following the series rules above.
+
+Return ONLY JSON with exactly the requested keys, e.g.
+{{"subtitle": "...", "card_title": "...", "sections": {{"机位": "...", "时间": "...", "交通": "..."}}, "cover": "f1",
+  "title": "...", "caption": "...", "tags": ["#..."]}}"""
+
+CARD_TEXT_FIELDS = ("subtitle", "card_title")
+
+
+def _card_want(proj, s, pname, fields, auto):
+    """Which fields to write. auto = only the empty ones (and only once per set)."""
+    c = s.get("card") or {}
+    secs = c.get("sections") or {}
+    t = project_template(pname, proj)
+    names = [k for k in t["info"]["sections"] if k != "器材"]
+    all_f = list(CARD_TEXT_FIELDS) + ["sec:" + k for k in names]
+    if fields:
+        want = [f for f in fields if f in all_f or f in ("cover", "caption")]
+    elif auto:
+        want = [f for f in CARD_TEXT_FIELDS if not (c.get(f) or "").strip()] + \
+               ["sec:" + k for k in names if not (secs.get(k) or "").strip()]
+        if want and "cover_photo" not in c:
+            want.append("cover")
+    else:
+        want = all_f + ["cover"]
+    if want and not (s.get("caption") or "").strip() and "caption" not in want and not fields:
+        want.append("caption")  # one call also writes the post text when there is none yet
+    return want
+
+
+def ai_card(name, set_id, fields=None, auto=False):
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+        s = _find_set(proj, set_id)
+        if not s:
+            raise KeyError("Set not found")
+        if auto and s.get("card_ai_t"):
+            return {"skipped": "already filled once"}
+        want = _card_want(proj, s, pname, fields, auto)
+        if not want:
+            return {"skipped": "nothing to fill"}
+        if AI["running"]:
+            raise ValueError("AI is already working")
+        s["card_ai_t"] = time.time()
+        save_projects(pr)
+    AI.update(running=True, step="✨ Writing the cover & info card…", done=0, total=1, error=None, project=name,
+              cost=0.0, mode="card", set=set_id, job=time.time())
+
+    def run():
+        run_dir = os.path.join(CACHE, "ai", "card%d" % int(time.time()))
+        try:
+            os.makedirs(run_dir, exist_ok=True)
+            rows, time_line = card_facts(proj, s)
+            ids, facts = {}, []
+            for i, r in enumerate(rows):
+                fid = "f%d" % (i + 1)
+                p = r["p"]
+                if ai_image(p, 768, os.path.join(run_dir, fid + ".jpg")):
+                    ids[fid] = p
+                bits = ["shoot folder 「%s」" % p["shoot"]]
+                if r["taken"]:
+                    bits.append("taken %s" % r["taken"].strftime("%Y-%m-%d %H:%M"))
+                if r["sunset"]:
+                    bits.append("sunset that day %s" % r["sunset"].strftime("%H:%M"))
+                bits.append("GPS %.4f, %.4f" % r["gps"] if r["gps"] else "no GPS")
+                if p.get("subject"):
+                    bits.append("earlier note: " + p["subject"])
+                facts.append("- %s %s: %s" % (r["mark"], fid, "; ".join(bits)))
+            if not ids:
+                raise RuntimeError("No preview images for this set")
+            c = s.get("card") or {}
+            known = "\n".join("- %s: %s" % (k, v) for k, v in (
+                ("post number", c.get("no") or s.get("post_no") or "not decided (write N)"),
+                ("set theme", s.get("theme", "")), ("why these photos", s.get("why", "")),
+                ("小红书 title", s.get("title", "")), ("caption", (s.get("caption") or "")[:400]),
+                ("subtitle", c.get("subtitle", "")), ("card title", c.get("card_title", ""))) if v) or "(nothing yet)"
+            desc = {"subtitle": "subtitle", "card_title": "card_title", "cover": "cover",
+                    "caption": "title, caption, tags"}
+            want_txt = ", ".join(desc.get(f) or ("sections.%s" % f[4:]) for f in want)
+            prompt = CARD_PROMPT.format(brief=proj["brief"] or pname, n=len(ids), files=", ".join(f + ".jpg" for f in ids),
+                                        facts="\n".join(facts), known=known, want=want_txt,
+                                        time_line=time_line or "（没有拍摄时间）")
+            res, cost = claude_json(with_rules(prompt, proj, True), run_dir, model=CAPTION_MODEL, effort="low")
+            AI["cost"] += cost or 0
+            secs_in = res.get("sections") or {}
+            with PROJ_LOCK:
+                pr = load_projects()
+                p2 = pr[pname]
+                x = _find_set(p2, set_id)
+                if not x:
+                    raise RuntimeError("Set was removed meanwhile")
+                c = x.setdefault("card", {})
+                c.setdefault("sections", {})
+                ai = c.setdefault("ai", {})
+                for f in want:
+                    if f in CARD_TEXT_FIELDS and str(res.get(f) or "").strip():
+                        c[f] = ai[f] = str(res[f]).strip()[:200]
+                    elif f.startswith("sec:"):
+                        k = f[4:]
+                        v = str(secs_in.get(k) or "").strip()
+                        if k == "时间":
+                            tip = v if v.startswith("!") else ("! " + v if v else "")
+                            v = "\n".join(filter(None, [time_line, tip]))
+                        if v:
+                            c["sections"][k] = v[:2000]
+                            ai["sec:" + k] = c["sections"][k]
+                    elif f == "cover":
+                        cp = ids.get(str(res.get("cover", "")).replace(".jpg", ""))
+                        if cp:
+                            c["cover_photo"] = cp["id"]
+                    elif f == "caption" and str(res.get("caption") or "").strip():
+                        x.update(title=str(res.get("title", ""))[:60], caption=str(res["caption"]),
+                                 tags=[str(t) for t in (res.get("tags") or [])][:12], captioned=time.time())
+                x.pop("renders", None)
+                p2.setdefault("runs", []).append({"time": time.time(), "mode": "card", "scored": 0,
+                                                  "cost": round(AI["cost"], 4)})
+                save_projects(pr)
+            AI.update(done=1, step="✨ Cover & info card text ready")
+        except Exception as e:
+            AI["error"] = str(e)
+            AI["step"] = "Error"
+        finally:
+            AI["running"] = False
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+    threading.Thread(target=run, daemon=True).start()
+    return dict(AI)
+
+
+# ---------------------------------------------------------------- live edit status (page refreshes itself)
+def edit_states(name):
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+    idx = edit_index()
+    out = {}
+    for s in proj["suggestions"]:
+        if s.get("status") in ("queued", "ready") and not s.get("trashed"):
+            st, sig = {}, []
+            for p in s["photos"]:
+                state, master, outs = photo_edit_state(p["stem"], idx)
+                st[p["id"]] = state
+                for f in outs:
+                    try:
+                        sig.append("%s:%d" % (f, os.path.getmtime(f)))
+                    except OSError:
+                        pass
+            out[s["id"]] = {"states": st, "sig": "|".join(sorted(sig))}
+    return {"sets": out}
+
+
+FONT_DIR = os.path.join(APP_DIR, "fonts")
+FONT_FILES = {"NotoSerifSC-Light.otf", "NotoSerifSC-Regular.otf", "NotoSerifSC-Bold.otf", "NotoSerifSC-SemiBold.otf"}
+
+
 # ---------------------------------------------------------------- server
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -3266,6 +3678,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(job or {"error": "no job"}, 200 if job else 404)
             elif u.path == "/api/template":
                 self.json(template_payload(q.get("name", "")))
+            elif u.path == "/api/edit-states":
+                self.json(edit_states(q.get("name", "")))
+            elif u.path.startswith("/font/"):
+                fn = u.path[6:]
+                if fn not in FONT_FILES or not os.path.exists(os.path.join(FONT_DIR, fn)):
+                    return self.json({"error": "font not found"}, 404)
+                with open(os.path.join(FONT_DIR, fn), "rb") as f:
+                    self.send(f.read(), "font/otf", cache=True)
             elif u.path == "/api/cardinfo":
                 self.json(card_content(q.get("name", ""), q.get("set", "")))
             elif u.path == "/ffull":
@@ -3386,10 +3806,13 @@ class Handler(BaseHTTPRequestHandler):
             elif u == "/api/ai-fill":
                 self.json(ai_fill(body.get("name", ""), body.get("set", ""), str(body.get("idea", ""))[:500]))
             elif u == "/api/set-candidates":
-                self.json({"photos": set_candidates(body.get("name", ""), body.get("set", ""))})
+                self.json(set_candidates(body.get("name", ""), body.get("set", "")))
             elif u == "/api/roll":
                 self.json(local_roll(body.get("name", ""), max(1, min(60, int(body.get("n", 10)))),
                                      "top" if body.get("where") == "top" else "bottom"))
+            elif u == "/api/ai-card":
+                self.json(ai_card(body.get("name", ""), body.get("set", ""),
+                                  [str(f) for f in body.get("fields") or []][:12] or None, bool(body.get("auto"))))
             elif u == "/api/ai-caption":
                 self.json(ai_caption(body.get("name", ""), body.get("set", ""), str(body.get("post_no", "")).strip()[:10]))
             elif u == "/api/ai-suggest":
@@ -3638,6 +4061,19 @@ span.st-raw,span.st-editing,span.st-done{padding:0 5px;border-radius:3px;font-si
 .tplprev #tplimgs{display:flex;gap:8px;align-items:flex-start;margin-top:6px;flex-wrap:wrap}
 .tplprev img{height:340px;border-radius:4px;box-shadow:0 2px 10px rgba(0,0,0,.5)}
 @media (max-width:1000px){.tplpanel{grid-template-columns:1fr}}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{border:0;border-radius:0;margin:0}
+.seg button.on{background:var(--pick);color:#05210e;font-weight:600}
+.seg .n{opacity:.7;font-size:11px}
+.ori{position:absolute;right:6px;bottom:6px;font-size:11px;font-weight:700;padding:1px 6px;border-radius:4px;background:#ff8a65;color:#000}
+.pkit{position:relative}
+.owarn{color:#ff8a65;font-size:12px;margin:4px 0}
+.vcform .fl{grid-template-columns:96px 1fr}
+.flab{display:flex;flex-wrap:wrap;gap:3px;align-items:center}
+.regen{padding:0 5px;font-size:11px;line-height:16px}
+.dtag{font-size:10px;color:#000;background:#ffd24d;border-radius:3px;padding:0 4px}
+.vcform .draft{border-color:#ffd24d!important;background:rgba(255,210,77,.08)!important}
+.vbanner{display:flex;gap:8px;align-items:center;padding:8px 10px;border-radius:8px;background:rgba(255,210,77,.12);color:#ffd24d;font-size:13px}
 </style></head><body><div id="app"></div><div class="toast" id="toast"></div>
 <script>
 const $=(s,e=document)=>e.querySelector(s);
@@ -3768,7 +4204,9 @@ async function openProject(name){
     <span id="tabst" class="sub"></span>
    </div>
    <div class="pane" data-p="roll">
-   <div class="bar-row" style="justify-content:flex-end"><button id="clearroll" class="sub" title="Remove all shuffled sets from this page">🧹 清空摇过的</button></div>
+   <div class="bar-row"><span class="seg" id="poolsel"><button data-pool="picked" class="${P.pool==='picked'?'on':''}">只摇 Pick 过的 <span class="n">${c.shuffle_picked}</span></button><button data-pool="all" class="${P.pool!=='picked'?'on':''}">全部 <span class="n">${c.shuffle_all}</span></button></span>
+    <span class="sub">${P.pool==='picked'?'only photos you picked while culling – also used by 🧠 AI':'picked + unmarked photos (rejected ones never)'}</span>
+    <button id="clearroll" class="sub" style="margin-left:auto" title="Remove all shuffled sets from this page">🧹 清空摇过的</button></div>
    <div id="hint"></div>
    <div id="rollbox" class="sugs"></div>
    </div>
@@ -3837,9 +4275,14 @@ async function openProject(name){
   const dash=app.querySelector('.dash'),sk='pf_rollscroll_'+P.name;
   let st=0;dash.addEventListener('scroll',()=>{if(PTAB!=='roll')return;clearTimeout(st);st=setTimeout(()=>{try{localStorage.setItem(sk,dash.scrollTop);}catch(e){}},200);},{passive:true});
   if(PTAB==='roll'&&!JUMPSET){const y=+(localStorage.getItem(sk)||0);if(y)setTimeout(()=>{dash.scrollTop=y;},60);}
+  app.querySelectorAll('#poolsel [data-pool]').forEach(b=>b.onclick=()=>{const v=b.dataset.pool;if(v===(P.pool||'all'))return;
+    api('/api/project',{name:P.name,pool:v}).then(()=>{
+      const clear=feedCount()&&confirm(`${v==='picked'?'之后只摇 Pick 过的照片。':'之后摇全部照片（Pick + 未标记）。'}\n要不要清空现在页面上摇过的组，马上按新的范围重新摇？\n（✅ 待修图发布 不受影响）`);
+      return clear?api('/api/project',{name:P.name,clear_roll:1}).then(()=>{try{localStorage.removeItem('pf_rollscroll_'+P.name);}catch(e){}}):null;})
+    .then(()=>openProject(P.name)).catch(e=>toast(e.message));});
   $('#clearroll').onclick=()=>{if(!feedCount())return;if(confirm('Clear all shuffled sets from this page? (✅ 待修图发布 sets are not affected)'))
     api('/api/project',{name:P.name,clear_roll:1}).then(()=>{FEED.batches=[];try{localStorage.removeItem('pf_rollscroll_'+P.name);}catch(e){}renderFeed();toast('Cleared');}).catch(e=>toast(e.message));};
-  $('#aigo').onclick=()=>{if(confirm('AI 重新配组 uses tokens (roughly $0.1–0.3). Continue?'))api('/api/ai-suggest',{name:P.name}).then(a=>{setTab('ai');watchJob(a);aiPoll();}).catch(e=>toast(e.message));};
+  $('#aigo').onclick=()=>{if(confirm('AI 重新配组 uses tokens (roughly $0.1–0.3).'+(P.pool==='picked'?'\nOnly picked photos are used (🎲 filter).':'')+' Continue?'))api('/api/ai-suggest',{name:P.name}).then(a=>{setTab('ai');watchJob(a);aiPoll();}).catch(e=>toast(e.message));};
   $('#aian').onclick=()=>api('/api/ai-suggest',{name:P.name,mode:'analyze'}).then(a=>{watchJob(a);aiPoll();}).catch(e=>toast(e.message));
   aiPoll(true);
   markBusy();
@@ -3895,11 +4338,10 @@ function lightbox(photos,i,setId){
     el.addEventListener('click',e=>{if(e.target===el||e.target.classList.contains('lbx'))closeLB();
       const n=e.target.closest('[data-n]');if(n){LB.i=+n.dataset.n;drawLB();}
       if(e.target.classList.contains('lbp'))stepLB(-1);if(e.target.classList.contains('lbn'))stepLB(1);});
-    el.addEventListener('contextmenu',async e=>{if(!e.target.closest('.lbimg'))return;e.preventDefault();const p=LB.photos[LB.i];
-      const oi=await openItems(p.shoot,p.stem);
-      const rm=LB.setId?[['✕ 从这组剔除 · Remove from this set',()=>{const sid=LB.setId,pid=p.id;editSet(sid,'remove',pid).then(s=>{if(!s)return;
-        if(!s.photos.length){closeLB();return;}LB.photos=s.photos;LB.i=Math.min(LB.i,s.photos.length-1);drawLB();});}],null]:[];
-      pmenu(e,p.stem,[...rm,...oi,null,['Open in shoot',()=>{closeLB();JUMP=p.stem;location.hash='#/shoot/'+encodeURIComponent(p.shoot);}]]);});}
+    el.addEventListener('contextmenu',e=>{const n=e.target.closest('[data-n]');if(!n&&!e.target.closest('.lbimg'))return;
+      const p=LB.photos[n?+n.dataset.n:LB.i];
+      photoMenu(e,p,LB.setId,{close:closeLB,removed:s=>{if(!LB)return;if(!s.photos.length){closeLB();return;}
+        LB.photos=s.photos;LB.i=Math.min(LB.i,s.photos.length-1);drawLB();}});});}
   el.style.display='flex';drawLB();
 }
 function drawLB(){
@@ -3927,15 +4369,21 @@ async function openPicker(id){
   let el=$('#pk');if(!el){el=document.createElement('div');el.id='pk';document.body.appendChild(el);}
   el.innerHTML='<div class="pkbox"><div class="sub">Loading…</div></div>';el.style.display='flex';
   let d;try{d=await api('/api/set-candidates',{name:PRJ.name,set:id});}catch(e){toast(e.message);el.style.display='none';return;}
-  const draw=f=>{const list=d.photos.filter(p=>!f||(p.subject+' '+p.tags.join(' ')+' '+p.shoot).includes(f));
-    el.querySelector('.pkgrid').innerHTML=list.map(p=>`<div class="pkit" data-id="${esc(p.id)}" title="${esc(p.subject)}"><img src="${pthumb(p)}"><div class="sub">${p.score}/10 · ${esc(p.tags.slice(0,3).join(' · '))}</div></div>`).join('')||'<div class="sub">No match.</div>';};
-  el.innerHTML=`<div class="pkbox"><div class="bar-row"><b>➕ Add photos</b><span class="sub">best matches for this set first · click to add</span>
+  const so=d.set_o,fits=p=>!so||!p.o||p.o==='s'||p.o===so,other=so==='h'?'竖图':'横图';let all=false;
+  const draw=f=>{const list=d.photos.filter(p=>(all||fits(p))&&(!f||(p.subject+' '+p.tags.join(' ')+' '+p.shoot).includes(f)));
+    el.querySelector('.pkgrid').innerHTML=list.map(p=>`<div class="pkit" data-id="${esc(p.id)}" title="${esc(p.subject)}"><img src="${pthumb(p)}">${fits(p)?'':`<span class="ori">${p.o==='h'?'横':'竖'}</span>`}<div class="sub">${p.score}/10 · ${esc(p.tags.slice(0,3).join(' · '))}</div></div>`).join('')||'<div class="sub">No match.</div>';};
+  const nOther=d.photos.filter(p=>!fits(p)).length;
+  el.innerHTML=`<div class="pkbox"><div class="bar-row"><b>➕ Add photos</b><span class="sub">${so?`这组是${so==='h'?'横图':'竖图'} – 只列同方向的 · `:''}best matches first · click to add</span>
+    ${so&&nOther?`<label class="sub"><input type="checkbox" id="pkall"> 也显示${other} (${nOther})</label>`:''}
     <input id="pkf" placeholder="filter: 富士山, 剪影, 1017…" style="margin-left:auto"><button id="pkx">Done</button></div><div class="pkgrid"></div></div>`;
   draw('');
   $('#pkf').oninput=e=>draw(e.target.value.trim());
+  const pa=$('#pkall');if(pa)pa.onchange=()=>{all=pa.checked;draw($('#pkf').value.trim());};
   $('#pkx').onclick=()=>el.style.display='none';
   el.onclick=async e=>{if(e.target===el){el.style.display='none';return;}const it=e.target.closest('.pkit');if(!it)return;
-    const s=await editSet(id,'add',it.dataset.id);if(s){it.remove();d.photos=d.photos.filter(p=>p.id!==it.dataset.id);toast('Added');}};
+    const p=d.photos.find(x=>x.id===it.dataset.id),off=p&&!fits(p);
+    const s=await editSet(id,'add',it.dataset.id);if(s){it.remove();d.photos=d.photos.filter(x=>x.id!==it.dataset.id);
+      toast(off?`Added – 注意：这张是${p.o==='h'?'横图':'竖图'}，和这组方向不一样`:'Added',off?4000:2600);}};
 }
 function bindCards(root){
   setTimeout(markBusy,0);
@@ -3950,7 +4398,7 @@ function bindCards(root){
       upd({unqueue:id}).then(()=>toast(paid?'Moved to 🧠 AI 推荐 – photos can be shuffled again':'Back in the 🎲 feed – photos can be shuffled again'));};
     if(q('.toready'))q('.toready').onclick=()=>{const st=Object.values((P.suggestions.find(x=>x.id===id)||{}).edit_state||{});
       if(st.some(x=>x!=='done')&&!confirm('Not every photo is finished yet. Move to 成图 anyway?'))return;
-      upd({to_ready:id}).then(()=>{toast('Moved to 🖼 成图');setTab('ready');});};
+      upd({to_ready:id}).then(()=>{setTab('ready');api('/api/ai').then(a=>toast(a.running&&a.mode==='card'?'Moved to 🖼 成图 · ✨ AI is writing the cover & info card text':'Moved to 🖼 成图',4000)).catch(()=>{});});};
     if(q('.toqueued'))q('.toqueued').onclick=()=>upd({to_queued:id}).then(()=>toast('Back in ✅ 待修图发布'));
     if(q('.vers'))q('.vers').onclick=()=>openVersions(id);
     if(q('.trash'))q('.trash').onclick=()=>upd({trash:id}).then(()=>toast('Moved to 🗑 回收站 – restore it any time'));
@@ -3983,9 +4431,7 @@ function bindCards(root){
     card.querySelectorAll('img[data-sh]').forEach((im,k)=>{
       const go=()=>{JUMP=im.dataset.st;location.hash='#/shoot/'+encodeURIComponent(im.dataset.sh);};
       im.onclick=()=>set?lightbox(set.photos,k,id):go();
-      im.oncontextmenu=async e=>{e.preventDefault();const oi=await openItems(im.dataset.sh,im.dataset.st);
-        pmenu(e,im.dataset.st,[['✕ 从这组剔除 · Remove from this set',()=>editSet(id,'remove',im.dataset.id)],null,...oi,null,['Mark this photo as posted…',()=>postPhotos(P.name,[im.dataset.id],()=>openProject(P.name))],
-        ['Already posted – add to an earlier post…',()=>pickPost(P,im.dataset.id)],null,['Open in shoot',go]]);};});
+      im.oncontextmenu=e=>photoMenu(e,{id:im.dataset.id,shoot:im.dataset.sh,stem:im.dataset.st},id);});
   });
 }
 async function aiPoll(first){
@@ -3998,7 +4444,7 @@ async function aiPoll(first){
   if(a.running){aiTimer=setTimeout(aiPoll,1500);watchJob(a);}
 }
 let AIJOB=null,JOBT=null,JUMPSET=null;
-const JOBNAME={template:'🎨 模板',fill:'🧠 AI 补全',caption:'✍️ 文案',suggest:'🧠 AI 重新配组',analyze:'🔍 照片分析'};
+const JOBNAME={card:'✨ 封面 & 信息卡文字',template:'🎨 模板',fill:'🧠 AI 补全',caption:'✍️ 文案',suggest:'🧠 AI 重新配组',analyze:'🔍 照片分析'};
 function watchJob(a){
   if(!a||!a.running)return;
   if(!AIJOB||AIJOB.job!==a.job){AIJOB={job:a.job,mode:a.mode,set:a.set,project:a.project};markBusy();}
@@ -4008,17 +4454,18 @@ async function pollJob(){
   if(!AIJOB)return;let a;try{a=await api('/api/ai');}catch(e){JOBT=setTimeout(pollJob,3000);return;}
   if(a.running&&a.job===AIJOB.job){markBusy(a.step);JOBT=setTimeout(pollJob,1500);return;}
   const job=AIJOB;AIJOB=null;markBusy();
-  if(a.error&&a.job===job.job){notice(`⚠ ${JOBNAME[job.mode]||'AI'} failed: ${a.error}`,job);return;}
+  if(a.error&&a.job===job.job){notice(`⚠ ${JOBNAME[job.mode]||'AI'} failed: ${a.error}`,job);if(job.set)refreshVersions(job.set,true);return;}
   // refresh what changed – in place, without jumping
   let P2=null;try{P2=await api('/api/project?name='+encodeURIComponent(job.project));}catch(e){}
   const here=view==='project'&&PRJ&&PRJ.name===job.project;
   if(P2&&here){
-    if(job.set){const set=(P2.roll||[]).concat(P2.suggestions,P2.trash||[]).find(x=>x.id===job.set);if(set)replaceSet(set);}
+    if(job.set){const set=(P2.roll||[]).concat(P2.suggestions,P2.trash||[]).find(x=>x.id===job.set);if(set)replaceSet(set);refreshVersions(job.set,true);}
     else{const d=app.querySelector('.dash'),y=d?d.scrollTop:0;await openProject(job.project);const d2=app.querySelector('.dash');if(d2)d2.scrollTop=y;}
   }
   const cost=a.cost?` · $${a.cost.toFixed(2)}`:'';
   const msg=job.mode==='fill'?`${JOBNAME.fill} done – ${a.step.replace(/^AI 补全 done – /,'')}${cost}`
     :job.mode==='caption'?`${JOBNAME.caption} ready${cost}`
+    :job.mode==='card'?`${JOBNAME.card} ready – check the yellow fields${cost}`
     :job.mode==='suggest'?`${JOBNAME.suggest} done – new sets in 🧠 AI 推荐${cost}`
     :`${JOBNAME[job.mode]||'AI'} done${cost}`;
   notice(msg,job);
@@ -4067,9 +4514,10 @@ function cropStyle(c,file){
 async function openVersions(id){
   let el=$('#ver');if(!el){el=document.createElement('div');el.id='ver';document.body.appendChild(el);
     el.addEventListener('click',e=>{if(e.target===el)el.style.display='none';});}
-  el.style.display='flex';el.innerHTML='<div class="verbox"><div class="sub">Loading…</div></div>';
+  el.style.display='flex';el.dataset.set=id;el.innerHTML='<div class="verbox"><div class="sub">Loading…</div></div>';
   let d;try{d=await api(`/api/versions?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(id)}`);}catch(e){toast(e.message);el.style.display='none';return;}
   drawVersions(el,id,d);
+  refreshEdits(true);
 }
 function drawVersions(el,id,d){
   const s=d.set,sel=JSON.parse(localStorage.getItem('pf_plats')||'["xhs","ig"]');
@@ -4089,17 +4537,19 @@ function drawVersions(el,id,d){
    <div id="vcard" class="vcard"></div>
    <div class="vtable" style="grid-template-columns:150px repeat(${d.platforms.length},1fr)">
     <div class="vh">母版 · Master</div>${d.platforms.map(pl=>`<label class="vh"><input type="checkbox" class="vpl" value="${pl.id}" ${sel.includes(pl.id)?'checked':''}> ${pl.name} <span class="sub">${pl.label}</span></label>`).join('')}
-    ${d.rows.map((r,i)=>`<div class="vm"><div class="vidx">${i+1}</div>${r.master?`<img src="/fimg?f=${encodeURIComponent(r.master)}&px=400">`:'<div class="vc miss"><span>—</span></div>'}
+    ${d.rows.map((r,i)=>`<div class="vm"><div class="vidx">${i+1}</div>${r.master?`<img data-vm="${esc(r.id)}" title="Right-click: open in Pixelmator…" src="/fimg?f=${encodeURIComponent(r.master)}&px=400">`:'<div class="vc miss"><span>—</span></div>'}
       <div class="sub">${esc(r.stem)} · <span class="${STATE_LBL[r.state][1]}">${STATE_LBL[r.state][0]}</span></div></div>
       ${d.platforms.map(pl=>cell(r,pl)).join('')}`).join('')}
    </div>
-   <div class="sub" style="margin:4px 0 8px">Your own versions win: export a 3:4 / 4:5 version yourself into 03_Export (any name starting with the photo’s file name) and it is picked up automatically – or right-click a cell to choose a file. Otherwise PhotoFlow crops the master (click to adjust). Exports are full resolution, JPEG 97, 4:4:4, ICC kept.</div>
+   <div class="sub" style="margin:4px 0 8px">Your own versions win: export a 3:4 / 4:5 version yourself into 03_Export (any name starting with the photo’s file name) and it is picked up automatically – or right-click a cell to choose a file. Otherwise PhotoFlow crops the master (click to adjust). Files that need no crop are copied exactly as they are (no second compression); crops are rendered at full resolution, JPEG 97, 4:4:4, ICC kept.</div>
    <div class="bar-row"><button id="vexport" class="primary">📤 导出到发布文件夹</button>
     ${(s.exports||[]).length?`<button id="vopen">Open last export</button><span class="sub">last: ${esc((s.exports[s.exports.length-1].folder||'').split('/').slice(-1)[0])}</span>`:''}
     ${allDone?'':'<span class="sub" style="color:var(--edit)">Some photos aren’t finished yet – they’ll be exported from what exists.</span>'}</div>
   </div>`;
   const reload=r=>{if(r)drawVersions(el,id,r);};
   loadCard(el,id,d);
+  el.querySelectorAll('img[data-vm]').forEach(im=>{const r=d.rows.find(x=>x.id===im.dataset.vm);
+    im.oncontextmenu=e=>photoMenu(e,{id:r.id,shoot:r.shoot,stem:r.stem},id,{close:()=>{el.style.display='none';},removed:()=>refreshVersions(id,true)});});
   el.querySelector('#vclose').onclick=()=>{el.style.display='none';};
   el.querySelectorAll('.vpl').forEach(c=>c.onchange=()=>localStorage.setItem('pf_plats',JSON.stringify([...el.querySelectorAll('.vpl:checked')].map(x=>x.value))));
   el.querySelectorAll('.vc[data-pl]').forEach(c=>{
@@ -4116,7 +4566,7 @@ function drawVersions(el,id,d){
     try{if(plats.includes('xhs'))await prepareCards(id,d,m=>b.textContent=m);
       b.textContent='Exporting photos…';
       const r=await api('/api/export-set',{name:PRJ.name,set:id,platforms:plats,post_no:el.querySelector('#vno').value.trim()});
-      toast(`Exported ${r.files} files → ${r.folder}${r.missing.length?` · missing: ${r.missing.length}`:''}`,5000);
+      toast(`Exported ${r.files} files${r.copied?` (${r.copied} copied as-is)`:''} → ${r.folder}${r.missing.length?` · missing: ${r.missing.length}`:''}`,6000);
       reload(await api(`/api/versions?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(id)}`));}
     catch(e){toast(e.message);b.disabled=false;b.textContent='📤 导出到发布文件夹';}};
   const vo=el.querySelector('#vopen');if(vo)vo.onclick=()=>api('/api/open-folder',{folder:s.exports[s.exports.length-1].folder}).catch(e=>toast(e.message));
@@ -4214,6 +4664,7 @@ function infoCanvas(t,vars,sections,clean){
   return cv;
 }
 async function renderCards(card,rowsById,full){
+  await loadFonts();
   const t=card.template,c=card.content,vars={no:c.no||'N',subtitle:c.subtitle||'',card_title:c.card_title||'',project:card.project,
     title:card.set_title||'',theme:card.set_theme||''};
   const row=rowsById[c.cover_photo]||Object.values(rowsById)[0];
@@ -4230,19 +4681,31 @@ async function renderCards(card,rowsById,full){
 }
 /* ------------------------------------------------ 成图: cover & info card panel */
 let CARD=null,CARDT=null;
+const CARD_KEYS=c=>['subtitle','card_title',...Object.keys(c.sections||{}).filter(k=>k!=='器材').map(k=>'sec:'+k)];
+function cardVal(c,k){return k.startsWith('sec:')?((c.sections||{})[k.slice(4)]||''):(c[k]||'');}
 async function loadCard(el,id,d){
   const box=el.querySelector('#vcard');if(!box)return;
   try{CARD=await api(`/api/cardinfo?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(id)}`);}catch(e){box.innerHTML=`<div class="sub">${esc(e.message)}</div>`;return;}
-  const c=CARD.content,t=CARD.template;
+  CARD_DIRTY=false;
+  const c=CARD.content,t=CARD.template,ai=c.ai||(c.ai={});
+  const busy=!!(AIJOB&&AIJOB.mode==='card'&&AIJOB.set===id);
+  const isDraft=k=>{const v=cardVal(c,k).trim();return !!v&&ai[k]!=null&&String(ai[k]).trim()===v;};
+  const keys=t.info.sections.filter(k=>k!=='器材').map(k=>'sec:'+k).concat(['subtitle','card_title']),drafts=keys.filter(isDraft);
+  const lab=(k,name)=>`<span class="flab">${name}${k?`<button class="regen" data-f="${esc(k)}" title="让 AI 只重写这一项（约 $0.02）" ${busy?'disabled':''}>↻</button>`:''}${k&&isDraft(k)?`<span class="dtag">AI 草稿${k==='sec:交通'?' · 请核对':''}</span>`:''}</span>`;
+  const dis=busy?'disabled':'';
   box.innerHTML=`<div class="vcform">
      <div class="bar-row"><b>封面 &amp; 信息卡</b><span class="sub">小红书 only · design = project template (⚙️ 设置)</span></div>
+     <div class="bar-row"><button id="c_ai" class="primary" ${dis}>✨ AI 帮我填</button>${drafts.length?`<button id="c_ok" title="Keep the AI text as it is" ${dis}>✓ 全部确认 (${drafts.length})</button>`:''}
+       <span class="sub">${drafts.length?'Yellow = AI draft – read it, change anything, then ✓.':'AI fills what’s empty · ↻ rewrites one field.'}</span></div>
+     ${busy?'<div class="vbanner"><span class="spin sm"></span> ✨ AI 正在写封面和信息卡… 大约 20–40 秒，写好后自动填进来</div>':''}
+     <div id="c_msg" class="sub"></div>
      <label class="sub"><input type="checkbox" id="cc_on" ${t.cover.enabled?'checked':''}> 带字封面</label>
      <label class="sub"><input type="checkbox" id="ci_on" ${t.info.enabled?'checked':''}> 信息卡（最后一张）</label>
-     <div class="fl">封面照片 <select id="c_photo">${d.rows.map((r,i)=>`<option value="${esc(r.id)}" ${r.id===c.cover_photo?'selected':''}>${i+1}. ${esc(r.stem)}${r.master?'':' (no master yet)'}</option>`).join('')}</select></div>
-     <div class="fl">副标题 <input id="c_sub" value="${esc(c.subtitle||'')}" placeholder="这篇的情绪，一句话"></div>
-     <div class="fl">卡片标题 <input id="c_title" value="${esc(c.card_title||'')}" placeholder="地名+场景 · 拍摄信息"></div>
-     ${t.info.sections.map(k=>`<div class="fl">${esc(k)}<textarea data-sec="${esc(k)}" rows="${k==='器材'?4:3}" placeholder="${k==='时间'?'日落 16:31 · 最佳 16:50–17:05\n! 一句关键提示（! 开头 = 强调色）':''}">${esc((c.sections||{})[k]||'')}</textarea></div>`).join('')}
-     <div class="sub">器材 comes from the photos’ EXIF – nothing is made up. Lines starting with ! use the accent colour.</div>
+     <div class="fl">${lab('','封面照片')}<select id="c_photo" ${dis}>${d.rows.map((r,i)=>`<option value="${esc(r.id)}" ${r.id===c.cover_photo?'selected':''}>${i+1}. ${esc(r.stem)}${r.master?'':' (no master yet)'}</option>`).join('')}</select></div>
+     <div class="fl">${lab('subtitle','副标题')}<input id="c_sub" data-k="subtitle" class="${isDraft('subtitle')?'draft':''}" value="${esc(c.subtitle||'')}" placeholder="这篇的情绪，一句话" ${dis}></div>
+     <div class="fl">${lab('card_title','卡片标题')}<input id="c_title" data-k="card_title" class="${isDraft('card_title')?'draft':''}" value="${esc(c.card_title||'')}" placeholder="地名+场景 · 拍摄信息" ${dis}></div>
+     ${t.info.sections.map(k=>`<div class="fl">${lab(k==='器材'?'':'sec:'+k,esc(k))}<textarea data-sec="${esc(k)}" data-k="${k==='器材'?'':'sec:'+esc(k)}" class="${k!=='器材'&&isDraft('sec:'+k)?'draft':''}" rows="${k==='器材'||k==='机位'?4:3}" placeholder="${k==='时间'?'日落 16:31 · 拍摄 16:38–16:52\n! 一句关键提示（! 开头 = 强调色）':''}" ${busy&&k!=='器材'?'disabled':''}>${esc((c.sections||{})[k]||'')}</textarea></div>`).join('')}
+     <div class="sub">器材 comes from the photos’ EXIF and 时间 line 1 (sunset, capture time) is computed from EXIF and the place – nothing is made up. Lines starting with ! use the accent colour.</div>
    </div>
    <div class="vcprev"><div class="sub" id="cprevmsg">Rendering preview…</div><div id="cprev"></div></div>`;
   const rowsById=Object.fromEntries(d.rows.map(r=>[r.id,r]));
@@ -4253,12 +4716,24 @@ async function loadCard(el,id,d){
     try{const out=await renderCards(CARD,rowsById,false);
       box.querySelector('#cprev').innerHTML='';
       for(const [k,cv] of Object.entries(out)){const im=document.createElement('img');im.src=cv.toDataURL('image/jpeg',0.85);im.title=k;box.querySelector('#cprev').appendChild(im);}
-      msg.textContent='Preview (low-res). Export renders at full resolution.';}
+      msg.textContent='Preview (low-res). Export renders at full resolution.'+fontNote();}
     catch(e){msg.textContent='⚠ '+e.message;}};
-  const changed=()=>{clearTimeout(CARDT);CARDT=setTimeout(()=>{preview();saveCard(id,false);},500);};
+  const changed=()=>{CARD_DIRTY=true;read();box.querySelectorAll('[data-k]').forEach(x=>{if(x.dataset.k){x.classList.toggle('draft',isDraft(x.dataset.k));}});
+    clearTimeout(CARDT);CARDT=setTimeout(()=>{preview();saveCard(id,false).then(()=>{CARD_DIRTY=false;});},500);};
   box.querySelectorAll('input,textarea,select').forEach(x=>x.addEventListener(x.type==='checkbox'||x.tagName==='SELECT'?'change':'input',changed));
   el.querySelector('#vno').addEventListener('input',changed);
+  const run=fields=>{read();clearTimeout(CARDT);return saveCard(id,false).then(()=>api('/api/ai-card',{name:PRJ.name,set:id,fields}))
+    .then(a=>{CARD_DIRTY=false;if(a.skipped){toast('Nothing to fill');return;}watchJob(a);aiPoll();loadCard(el,id,d);}).catch(e=>toast(e.message));};
+  box.querySelector('#c_ai').onclick=()=>{read();const empty=keys.filter(k=>!cardVal(c,k).trim());
+    if(empty.length){run(empty);return;}
+    if(confirm('所有字段都已经有内容。让 AI 全部重写吗？\n（你改过的文字会被替换，约 $0.03）'))run([...keys,'cover']);};
+  box.querySelectorAll('.regen').forEach(b=>b.onclick=()=>run([b.dataset.f]));
+  const ok=box.querySelector('#c_ok');if(ok)ok.onclick=()=>{read();c.ai={};clearTimeout(CARDT);saveCard(id,false).then(()=>loadCard(el,id,d));};
   preview();
+  // first time a finished set is opened: AI writes the empty fields by itself (once)
+  if(!busy&&!CARD.ai_tried&&CARD.status==='ready'&&keys.some(k=>!cardVal(c,k).trim()))
+    api('/api/ai-card',{name:PRJ.name,set:id,auto:true}).then(a=>{if(a.running){watchJob(a);aiPoll();loadCard(el,id,d);}})
+      .catch(()=>{const m=box.querySelector('#c_msg');if(m)m.textContent='AI is busy with another job – press ✨ AI 帮我填 when it’s done.';});
 }
 function saveCard(id,withTemplate){if(!CARD)return Promise.resolve();
   return api('/api/card-save',{name:PRJ.name,set:id,content:CARD.content,template:CARD.template}).catch(e=>toast(e.message));}
@@ -4316,9 +4791,56 @@ async function previewTemplate(box){
                                 Object.fromEntries(d.rows.map(r=>[r.id,r])),false);
     const imgs=box.querySelector('#tplimgs');imgs.innerHTML='';
     for(const [k,cv] of Object.entries(out)){const im=document.createElement('img');im.src=cv.toDataURL('image/jpeg',0.85);im.title=k;imgs.appendChild(im);}
-    msg.textContent='Preview with sample text (your real text is filled in per post in 🖼 成图).';
+    msg.textContent='Preview with sample text (your real text is filled in per post in 🖼 成图).'+fontNote();
   }catch(e){msg.textContent='⚠ '+e.message;}
 }
+/* ------------------------------------------------ one right-click menu for a photo of a set (thumbnails, large view, 成图) */
+async function photoMenu(e,ph,setId,opts={}){
+  e.preventDefault();const P=PRJ,oi=await openItems(ph.shoot,ph.stem);
+  const go=()=>{if(opts.close)opts.close();JUMP=ph.stem;location.hash='#/shoot/'+encodeURIComponent(ph.shoot);};
+  pmenu(e,ph.stem,[
+    ...(setId?[['✕ 从这组剔除 · Remove from this set',()=>editSet(setId,'remove',ph.id).then(s=>{if(s&&opts.removed)opts.removed(s);})],null]:[]),
+    ...oi,null,
+    ['Mark this photo as posted…',()=>postPhotos(P.name,[ph.id],()=>{if(opts.close)opts.close();openProject(P.name);})],
+    ['Already posted – add to an earlier post…',()=>pickPost(P,ph.id)],null,
+    ['Open in shoot',go]]);
+}
+/* ------------------------------------------------ live edit status: exports / .pxd saves show up by themselves */
+let ESIG={},ESBUSY=false,VPEND=null,CARD_DIRTY=false;
+async function refreshEdits(force){
+  if(ESBUSY||view!=='project'||!PRJ||document.hidden)return;
+  const vo=$('#ver'),vopen=!!(vo&&vo.style.display==='flex');
+  if(VPEND)refreshVersions(VPEND);
+  if(!force&&!vopen&&PTAB!=='queued'&&PTAB!=='ready')return;
+  ESBUSY=true;
+  try{const r=await api('/api/edit-states?name='+encodeURIComponent(PRJ.name));
+    for(const [id,x] of Object.entries(r.sets)){
+      const s=PRJ.suggestions.find(y=>y.id===id),prev=ESIG[id];ESIG[id]=x.sig;
+      if(s&&JSON.stringify(s.edit_state||{})!==JSON.stringify(x.states)){s.edit_state=x.states;replaceSet(s);}
+      if(vopen&&vo.dataset.set===id&&prev!==undefined&&prev!==x.sig)refreshVersions(id);
+    }}catch(e){}
+  ESBUSY=false;
+}
+async function refreshVersions(id,force){
+  const el=$('#ver');if(!el||el.style.display!=='flex'||el.dataset.set!==id){if(VPEND===id)VPEND=null;return;}
+  const a=document.activeElement;
+  if(!force&&(CARD_DIRTY||(a&&el.contains(a)&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)))){VPEND=id;return;}  // typing – later
+  VPEND=null;
+  try{const d=await api(`/api/versions?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(id)}`);
+    const b=el.querySelector('.verbox'),y=b?b.scrollTop:0;drawVersions(el,id,d);const b2=el.querySelector('.verbox');if(b2)b2.scrollTop=y;}catch(e){}
+}
+setInterval(()=>refreshEdits(false),4000);
+window.addEventListener('focus',()=>refreshEdits(true));
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshEdits(true);});
+/* ------------------------------------------------ fonts: the series font ships with PhotoFlow */
+let FONTS_P=null,FONT_OK=null;
+function loadFonts(){
+  if(!FONTS_P)FONTS_P=Promise.all([['Light',300],['Regular',400],['Bold',700]].map(([n,w])=>
+    new FontFace('Noto Serif CJK SC',`url(/font/NotoSerifSC-${n}.otf)`,{weight:String(w)}).load()
+      .then(f=>{document.fonts.add(f);return true;}).catch(()=>false))).then(r=>FONT_OK=r.every(Boolean));
+  return FONTS_P;
+}
+function fontNote(){return FONT_OK===false?' ⚠ Noto Serif CJK SC didn’t load – this preview uses a fallback font.':'';}
 function pickPost(P,pid){
   if(!P.posted.length){postPhotos(P.name,[pid],()=>openProject(P.name));return;}
   const list=P.posted.slice(0,15).map((x,i)=>`${i+1}. ${x.title||x.url||'(untitled)'} (${new Date(x.time*1000).toLocaleDateString()})`).join('\n');
@@ -4326,6 +4848,7 @@ function pickPost(P,pid){
   api('/api/project',{name:P.name,merge_into:x.time,ids:[pid]}).then(()=>{toast('Added to post');openProject(P.name);}).catch(e=>toast(e.message));}
 function sug(s,kind){
   const has=!!(s.caption||s.title);
+  const ors=s.photos.map(p=>p.o||''),nh=ors.filter(o=>o==='h').length,nv=ors.filter(o=>o==='v').length,mixed=nh>0&&nv>0;
   const cap=`${s.title||''}\n\n${s.caption||''}\n\n${(s.tags||[]).join(' ')}`;
   const tagline=p=>p.tags&&p.tags.length?`<div class="sub">${p.tags.map(esc).join(' · ')}</div>`:'';
   const btns=kind==='roll'
@@ -4339,8 +4862,8 @@ function sug(s,kind){
     :`${(()=>{const st=Object.values(s.edit_state||{}),n=st.filter(x=>x==='done').length;return st.length?`<button class="toready${n===st.length?' primary':''}" title="${n}/${st.length} edited">🖼 进入成图 · ${n}/${st.length}</button>`:'';})()}${has?'<button class="copy">Copy text</button>':'<button class="write">✍️ Write caption (AI)</button>'}<button class="post">Mark as posted</button><button class="unqueue" title="Shuffle sets go back to 🎲; AI sets go back to 🧠 AI 推荐">Move out</button><button class="trash" title="Move to the bin – you can restore it later">🗑</button>`;
   const edit=kind==='trash'?'':`<button class="fill" title="Keep your photos and fill the set back up with matching ones (free). Again = new picks.">🔁 补全</button><button class="addp" title="Pick photos to add (free)">➕ 加照片</button><button class="aifill" title="Tell AI your idea; it looks at your photos and fills the set (a few cents)">🧠 AI 补全</button>`;
   return `<div class="sug${kind==='roll'?' roll':''}" data-id="${s.id}" data-kind="${kind}">
-   <div class="simgs">${s.photos.map((p,i)=>`<figure draggable="${kind==='trash'?'false':'true'}" data-pid="${esc(p.id)}"><div class="fw"><img draggable="false" loading="lazy" data-sh="${esc(p.shoot)}" data-st="${esc(p.stem)}" data-id="${esc(p.id)}" src="${pthumb(p,'preview')}" title="Click: view this set large · Right-click: more"><button class="rm" data-rm="${esc(p.id)}" title="Remove from this set">✕</button>${s.edit_state&&s.edit_state[p.id]?`<span class="est ${STATE_LBL[s.edit_state[p.id]][1]}">${STATE_LBL[s.edit_state[p.id]][0]}</span>`:''}${p.auto?`<button class="pin" data-pin="${esc(p.id)}" title="Added by 补全 – click to keep it when you 补全 again">补 · 📌 keep</button>`:''}</div><figcaption><b>${i+1}</b> ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${p.picked?' · <span style="color:var(--pick)">picked</span>':''} · ${p.score}/10${p.role?' · '+esc(p.role):''}</span>${p.subject&&kind==='roll'?`<div>${esc(p.subject)}</div>`:''}${kind==='roll'?tagline(p):''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</figcaption></figure>`).join('')}</div>
-   <div class="stxt"><div class="theme">${kind==='roll'?(s.mode==='contrast'?'🎲 对比 · ':'🎲 ')+'':''}${esc(s.theme||'')}</div>${s.removed?`<div class="sub" style="color:var(--edit)">${s.removed} photo${s.removed>1?'s':''} already posted – removed from this set</div>`:''}<div class="sub">${esc(s.why||'')}</div>
+   <div class="simgs">${s.photos.map((p,i)=>`<figure draggable="${kind==='trash'?'false':'true'}" data-pid="${esc(p.id)}"><div class="fw"><img draggable="false" loading="lazy" data-sh="${esc(p.shoot)}" data-st="${esc(p.stem)}" data-id="${esc(p.id)}" src="${pthumb(p,'preview')}" title="Click: view this set large · Right-click: more"><button class="rm" data-rm="${esc(p.id)}" title="Remove from this set">✕</button>${mixed&&(p.o==='h'||p.o==='v')?`<span class="ori">${p.o==='h'?'横':'竖'}</span>`:''}${s.edit_state&&s.edit_state[p.id]?`<span class="est ${STATE_LBL[s.edit_state[p.id]][1]}">${STATE_LBL[s.edit_state[p.id]][0]}</span>`:''}${p.auto?`<button class="pin" data-pin="${esc(p.id)}" title="Added by 补全 – click to keep it when you 补全 again">补 · 📌 keep</button>`:''}</div><figcaption><b>${i+1}</b> ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${p.picked?' · <span style="color:var(--pick)">picked</span>':''} · ${p.score}/10${p.role?' · '+esc(p.role):''}</span>${p.subject&&kind==='roll'?`<div>${esc(p.subject)}</div>`:''}${kind==='roll'?tagline(p):''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</figcaption></figure>`).join('')}</div>
+   <div class="stxt"><div class="theme">${kind==='roll'?(s.mode==='contrast'?'🎲 对比 · ':'🎲 ')+'':''}${esc(s.theme||'')}</div>${s.removed?`<div class="sub" style="color:var(--edit)">${s.removed} photo${s.removed>1?'s':''} already posted – removed from this set</div>`:''}${mixed&&kind!=='trash'?`<div class="owarn">⚠ 横竖混在一起（横 ${nh} · 竖 ${nv}）– 一组最好统一方向：✕ 剔除少数方向的，再 🔁 补全（只会补同方向的）</div>`:''}<div class="sub">${esc(s.why||'')}</div>
     ${has?`<div class="cap">${esc(cap)}</div>`:''}
     <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">${btns}</div>
     <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">${edit}</div></div>

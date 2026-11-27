@@ -37,13 +37,16 @@ PhotoFlow 负责把这个循环可视化、记录每张照片的修图和导出�
   - 相机卡自动导入：`watch_cards()` 监视 `/Volumes`，`import_cards()` 写入 `01_Import`
   - 用外部软件打开：`detect_apps()`、`open_photo()`（Pixelmator Pro、Lightroom、Final Cut 等）
   - 系列项目（小红书）：`projects.json`，`DEFAULT_PROJECTS` 里是「湘南101」的默认配置（关键词 + GPS 范围匹配拍摄）
-  - AI 功能：通过本机 `claude` CLI 调用（`claude_json()`），用拼好的 contact sheet 一次给 AI 看多张图。打分 `ai_suggest()`、组图补全 `ai_fill()`、文案 `ai_caption()`、模板编辑 `ai_template()`。模型可用 `PHOTOFLOW_*_MODEL` 环境变量切换
-  - 平台版本与导出：`PLATFORMS`、`set_version()`、`render_version()`、`export_set()`
+  - AI 功能：通过本机 `claude` CLI 调用（`claude_json()`），用拼好的 contact sheet 一次给 AI 看多张图。打分 `ai_suggest()`、组图补全 `ai_fill()`、文案 `ai_caption()`、模板编辑 `ai_template()`、封面/信息卡文字 `ai_card()`（进入成图时自动写一次空字段；日落时间 `sun_times()` 和拍摄时间在本地算，不让 AI 编）。模型可用 `PHOTOFLOW_*_MODEL` 环境变量切换
+  - 平台版本与导出：`PLATFORMS`、`set_version()`、`render_version()`、`export_set()`（不需要裁切的 JPEG 用 `export_version()` 原样复制，不二次压缩）
+  - 照片方向（横/竖）：`photo_orient()` 读 EXIF 尺寸+旋转，`_compat()` 保证一组只用同一方向；🎲 范围（只 Pick / 全部）：`pool_ok()`
+  - 修图状态自动刷新：页面每 4 秒和切回窗口时请求 `/api/edit-states`
   - 封面/信息卡模板：`TEMPLATE_SHONAN`、`project_template()`、`save_render()`
   - 路由在 `class Handler` 的 `do_GET` / `do_POST` 里（`/api/...`、`/img`、`/video` 等）
 - `render.js`：JXA 脚本，用 ImageIO 做全分辨率裁切/转换，保留 ICC。
 - `contactsheet.js`：JXA 脚本，把多张缩略图拼成一张带标签的 contact sheet 给 AI 看。
 - `PhotoFlow.command`：双击启动。
+- `fonts/`：Noto Serif CJK SC（Light / Regular / Bold，SIL OFL），封面和信息卡用，页面经 `/font/` 自己加载。不进 git。
 - 运行时数据（不要手改结构，改代码时注意兼容旧数据）：`state.json`（每次拍摄的 picks/rejects/done）、`projects.json`、`history.jsonl`、`snapshot.json`。
 
 ## 运行

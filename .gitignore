@@ -7,3 +7,4 @@ snapshot.json
 *.bak-*
 __pycache__/
 .DS_Store
+fonts/
