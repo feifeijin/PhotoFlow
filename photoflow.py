@@ -1809,6 +1809,47 @@ def with_rules(prompt, proj, context=False):
     return prompt
 
 
+# ---- how much of the Claude Code plan is used (the CLI's /usage – no model call, costs nothing)
+USAGE = {"t": 0, "data": None}
+USAGE_LOCK = threading.Lock()
+SESSION_RE = re.compile(r"Current session:\s*(\d+(?:\.\d+)?)%\s*used(?:\s*·\s*resets\s*([^\n]+))?", re.I)
+WEEK_RE = re.compile(r"Current week \(all models\):\s*(\d+(?:\.\d+)?)%\s*used(?:\s*·\s*resets\s*([^\n]+))?", re.I)
+
+
+def claude_usage(max_age=30):
+    """{'ok', 'session' %, 'session_reset', 'week' %, 'week_reset'} – ok False when it can't be read (e.g. API key)."""
+    with USAGE_LOCK:
+        if USAGE["data"] is not None and time.time() - USAGE["t"] < max_age:
+            return USAGE["data"]
+        env = dict(os.environ)
+        for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
+            env.pop(k, None)
+        d = {"ok": False}
+        try:
+            os.makedirs(CACHE, exist_ok=True)
+            r = subprocess.run([CLAUDE_BIN, "-p", "/usage", "--output-format", "json", "--no-session-persistence"],
+                               cwd=CACHE, capture_output=True, text=True, timeout=60, env=env)
+            text = json.loads(r.stdout).get("result") or ""
+            m, w = SESSION_RE.search(text), WEEK_RE.search(text)
+            if m:
+                d = {"ok": True, "session": float(m.group(1)), "session_reset": (m.group(2) or "").strip(),
+                     "week": float(w.group(1)) if w else None, "week_reset": ((w.group(2) or "").strip() if w else "")}
+            else:
+                d = {"ok": False, "error": text[:200] or (r.stderr or "")[:200]}
+        except Exception as e:
+            d = {"ok": False, "error": str(e)[:200]}
+        USAGE.update(t=time.time(), data=d)
+        return d
+
+
+def stopping():
+    """True when ⏹ was pressed for the job that is running now."""
+    return bool(AI.get("stop")) and AI.get("stop") == AI.get("job")
+
+
+_PROCS = set()  # claude processes started by PhotoFlow (⏹ ends them at once)
+
+
 def claude_json(prompt, cwd, timeout=900, model=None, effort=None):
     """Run Claude Code headless in `cwd` (it may Read images there); return parsed JSON from its answer."""
     env = dict(os.environ)
@@ -1824,11 +1865,23 @@ def claude_json(prompt, cwd, timeout=900, model=None, effort=None):
             cmd += ["--model", model]
         if effort:
             cmd += ["--effort", effort]
-        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+        pr = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        _PROCS.add(pr)
+        try:
+            out, err = pr.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pr.kill()
+            pr.communicate()
+            raise
+        finally:
+            _PROCS.discard(pr)
+        r = subprocess.CompletedProcess(cmd, pr.returncode, out, err)
     except FileNotFoundError:
         raise RuntimeError("Can't find the claude command (%s)" % CLAUDE_BIN)
     except subprocess.TimeoutExpired:
         raise RuntimeError("Claude took too long")
+    if stopping():
+        raise RuntimeError("Stopped by you")
     try:
         meta = json.loads(r.stdout)
     except ValueError:
@@ -2078,7 +2131,7 @@ def ai_suggest(name, k=3, mode="suggest"):
     if AI["running"]:
         raise ValueError("AI is already working")
     AI.update(running=True, step="Collecting photos…", done=0, total=0, error=None, project=name, cost=0.0,
-              mode=mode, set=None, job=time.time(), prefix="", stop=False)
+              mode=mode, set=None, job=time.time(), prefix="", stop=False)  # ⏹ = ai_stop()
 
     def run():
         try:
@@ -2115,27 +2168,68 @@ def _unscored(name):
                and p["id"] not in proj["scores"])
 
 
-def ai_batch(name, rounds=BATCH_MAX, workers=4, k=3):
+def ai_batch(name, rounds=BATCH_MAX, workers=4, k=3, cap=None, week_cap=None):
+    """cap / week_cap: stop before the 5-hour / weekly plan usage goes past this many percent."""
     if AI["running"]:
         raise ValueError("AI is already working")
     rounds = max(1, min(BATCH_MAX, int(rounds or BATCH_MAX)))
     workers = max(1, min(8, int(workers or 4)))
+    cap = max(1, min(100, float(cap))) if cap else None
+    week_cap = max(1, min(100, float(week_cap))) if week_cap else None
+    u0 = None
+    if cap or week_cap:
+        u0 = claude_usage(0)
+        if not u0.get("ok"):
+            raise ValueError("读不到 Claude 的用量（%s）– 没法按百分比停。可以清空百分比，改用「最多几轮」。"
+                             % (u0.get("error") or "unknown")[:80])
+        if cap and u0["session"] >= cap:
+            raise ValueError("5 小时额度已经用了 %d%%，已经到了你设的 %d%%" % (u0["session"], cap))
+        if week_cap and u0.get("week") is not None and u0["week"] >= week_cap:
+            raise ValueError("本周额度已经用了 %d%%，已经到了你设的 %d%%" % (u0["week"], week_cap))
     AI.update(running=True, step="🔋 Starting %d at once…" % workers, done=0, total=rounds, error=None, project=name,
               cost=0.0, mode="batch", set=None, job=time.time(), prefix="🔋 ×%d · " % workers, stop=False, made=0,
-              rounds=0, workers=workers)
+              rounds=0, workers=workers, usage=u0, cap=cap, week_cap=week_cap)
     st = {"started": 0, "done": 0, "made": 0, "fails": 0, "soft": 0, "why": ""}
     lock = threading.Lock()
 
     def prefix():
-        AI["prefix"] = "🔋 ×%d · %d rounds · %d new sets · $%.2f · " % (workers, st["done"], st["made"], AI["cost"])
+        u = AI.get("usage") or {}
+        use = (" · 5h %d%%%s" % (u["session"], "/%d%%" % cap if cap else "")) if u.get("ok") else ""
+        AI["prefix"] = "🔋 ×%d%s · %d rounds · %d new sets · $%.2f · " % (workers, use, st["done"], st["made"], AI["cost"])
+
+    def over_cap():
+        """Stop starting rounds when the rounds already running would take usage past the cap."""
+        if not (cap or week_cap):
+            return ""
+        u = claude_usage(25)
+        if not u.get("ok"):
+            return ""  # can't read it right now – the plan's own limit still stops the run
+        AI["usage"] = u
+        flying = st["started"] - st["done"] + 1
+        if cap:
+            per = max(0.5, (u["session"] - u0["session"]) / st["done"]) if st["done"] else 1.5
+            if u["session"] + per * flying > cap:
+                return "reached your %d%% cap of the 5-hour limit (now %d%%)" % (cap, u["session"])
+        if week_cap and u.get("week") is not None:
+            perw = max(0.2, (u["week"] - (u0.get("week") or 0)) / st["done"]) if st["done"] else 0.5
+            if u["week"] + perw * flying > week_cap:
+                return "reached your %d%% cap of the weekly limit (now %d%%)" % (week_cap, u["week"])
+        return ""
 
     def worker(n):
-        time.sleep(n * 4)  # start a few seconds apart
+        for _ in range(n * 4):  # start a few seconds apart
+            if stopping() or st["why"]:
+                return
+            time.sleep(1)
         while True:
+            why = over_cap()
             with lock:
-                if AI.get("stop") or st["why"] or st["started"] >= rounds:
+                if why and not st["why"]:
+                    st["why"] = why
+                if stopping() or st["why"] or st["started"] >= rounds:
                     return
                 st["started"] += 1
+                prefix()
             try:
                 made = _suggest_work(name, k, "suggest") or 0
                 with lock:
@@ -2148,6 +2242,8 @@ def ai_batch(name, rounds=BATCH_MAX, workers=4, k=3):
                 msg = str(e)
                 with lock:
                     st["started"] -= 1  # this round didn't happen
+                    if stopping():
+                        return
                     if _limit_hit(msg):
                         st["why"] = "limit reached – " + msg[:160]
                         return
@@ -2157,15 +2253,15 @@ def ai_batch(name, rounds=BATCH_MAX, workers=4, k=3):
                             st["why"] = "Claude keeps saying it's busy – " + msg[:160]
                             return
                         wait = min(180, 20 * st["soft"])
+                        AI["prefix"] = "🔋 ×%d · waiting %ds (Claude is busy) · " % (workers, wait)
                     else:
                         st["fails"] += 1  # an odd answer – go on, give up after a few in a row
                         if st["fails"] >= 2 + workers:
                             st["why"] = "stopped after %d errors in a row – %s" % (st["fails"], msg[:160])
                             return
                         wait = 2
-                    AI["prefix"] = "🔋 ×%d · waiting %ds (Claude is busy) · " % (workers, wait) if wait > 2 else AI["prefix"]
                 for _ in range(wait):
-                    if AI.get("stop") or st["why"]:
+                    if stopping() or st["why"]:
                         return
                     time.sleep(1)
 
@@ -2189,7 +2285,12 @@ def ai_batch(name, rounds=BATCH_MAX, workers=4, k=3):
         except Exception as e:
             st["why"] = st["why"] or "stopped – " + str(e)[:160]
         finally:
-            end = "stopped by you" if AI.get("stop") else st["why"] or "done"
+            end = "stopped by you" if stopping() else st["why"] or "done"
+            if cap or week_cap:
+                u = claude_usage(0)
+                if u.get("ok"):
+                    AI["usage"] = u
+                    end += " · now 5h %d%%%s" % (u["session"], (" · week %d%%" % u["week"]) if u.get("week") is not None else "")
             AI.update(step="🔋 %d round%s · %d new sets · $%.2f · %s" % (
                 st["done"], "" if st["done"] == 1 else "s", st["made"], AI["cost"], end),
                 running=False, prefix="", stop=False, made=st["made"], rounds=st["done"])
@@ -2201,9 +2302,16 @@ def ai_batch(name, rounds=BATCH_MAX, workers=4, k=3):
 
 
 def ai_stop():
-    if AI["running"] and AI.get("mode") == "batch":
-        AI["stop"] = True
-        AI["prefix"] = "⏹ stopping after this round · " + AI.get("prefix", "")
+    """⏹ Stop the running AI job now – the claude processes PhotoFlow started are ended at once."""
+    if AI["running"]:
+        AI["stop"] = AI.get("job")
+        AI["prefix"] = "⏹ stopping… "
+        AI["step"] = "⏹ stopping…"
+        for pr in list(_PROCS):
+            try:
+                pr.terminate()
+            except Exception:
+                pass
     return dict(AI)
 
 
@@ -3864,6 +3972,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(job or {"error": "no job"}, 200 if job else 404)
             elif u.path == "/api/template":
                 self.json(template_payload(q.get("name", "")))
+            elif u.path == "/api/usage":
+                self.json(claude_usage(max(0, min(600, float(q.get("age", 60))))))
             elif u.path == "/api/author-pool":
                 self.json(author_pool(q.get("name", "")))
             elif u.path == "/api/edit-states":
@@ -4008,7 +4118,8 @@ class Handler(BaseHTTPRequestHandler):
             elif u == "/api/ai-caption":
                 self.json(ai_caption(body.get("name", ""), body.get("set", ""), str(body.get("post_no", "")).strip()[:10]))
             elif u == "/api/ai-batch":
-                self.json(ai_batch(body.get("name", ""), body.get("rounds") or BATCH_MAX, body.get("workers") or 4))
+                self.json(ai_batch(body.get("name", ""), body.get("rounds") or BATCH_MAX, body.get("workers") or 4,
+                                   cap=body.get("cap"), week_cap=body.get("week_cap")))
             elif u == "/api/ai-stop":
                 self.json(ai_stop())
             elif u == "/api/ai-suggest":
@@ -4400,7 +4511,7 @@ async function openProject(name){
    </div>
    <div class="bar-row">
     ${AUTHOR?'<button id="authnew" class="primary">✍️ 新的一篇 · 从一张照片开始</button>':''}<button id="aigo" ${AUTHOR?'style="display:none"':''} title="AI looks at a random batch of good photos and builds new sets">🧠 AI 重新配组</button>
-    <button id="aibatch" ${AUTHOR?'style="display:none"':''} title="Keep running 🧠 AI 重新配组 until this 5-hour Claude limit is used up (or you stop it)">🔋 用完剩余额度</button><button id="aistop" style="display:none">⏹ 停下</button>
+    <button id="aibatch" ${AUTHOR?'style="display:none"':''} title="Keep running 🧠 AI 重新配组 until this 5-hour Claude limit is used up (or you stop it)">🔋 用完剩余额度</button><button id="aistop" style="display:none" title="Stop the AI job that is running now">⏹ 立刻停下</button><span id="usage" class="sub"></span>
     <button id="aian" ${AUTHOR?'style="display:none"':''} ${c.pool-c.scored?'':'disabled'}>🔍 Analyse more photos (${Math.min(P.batch_max,c.pool-c.scored)} of ${c.pool-c.scored} left)</button><span id="aist" class="sub"></span></div>
    ${AUTHOR?'<div class="sub" style="margin-top:6px">✍️ 作者模式：每一篇从你选的一张照片和一句你想说的话开始，其余照片由你来挑。分数和 AI 配组都藏起来了；AI 只在你需要时帮你找照片，或者写机位、时间、交通这些信息。🎲 灵感 = 随手翻翻你忘掉的照片。</div>':''}
    <div class="sub" style="margin-top:6px${AUTHOR?';display:none':''}">🎲 摇一摇: just scroll down – more sets load by themselves, built on this Mac from the saved analysis (no AI, no cost). 👍 saves a set and teaches it what you like; 👎 never shows that combination again. ✍️ asks AI for a caption only for sets you keep.${P.runs.length?'<br>Recent AI runs: '+P.runs.map(r=>`${new Date(r.time*1000).toLocaleDateString()} ${r.mode||'suggest'}${r.scored?' '+r.scored+' new':''} · $${(r.cost||0).toFixed(2)}`).join(' · '):''}</div>
@@ -4499,7 +4610,8 @@ async function openProject(name){
     api('/api/project',{name:P.name,clear_roll:1}).then(()=>{FEED.batches=[];try{localStorage.removeItem('pf_rollscroll_'+P.name);}catch(e){}renderFeed();toast('Cleared');}).catch(e=>toast(e.message));};
   $('#aigo').onclick=()=>{if(confirm('AI 重新配组 uses tokens (roughly $0.1–0.3).'+(P.pool==='picked'?'\nOnly picked photos are used (🎲 filter).':'')+' Continue?'))api('/api/ai-suggest',{name:P.name}).then(a=>{setTab('ai');watchJob(a);aiPoll();}).catch(e=>toast(e.message));};
   const ab=$('#aibatch');if(ab)ab.onclick=()=>batchDialog(P);
-  const sp=$('#aistop');if(sp)sp.onclick=()=>api('/api/ai-stop',{}).then(()=>toast('会在这一轮结束后停下')).catch(e=>toast(e.message));
+  const sp=$('#aistop');if(sp)sp.onclick=()=>api('/api/ai-stop',{}).then(()=>{toast('⏹ 已停下');aiPoll();}).catch(e=>toast(e.message));
+  api('/api/usage?age=120').then(showUsage).catch(()=>{});
   $('#aian').onclick=()=>api('/api/ai-suggest',{name:P.name,mode:'analyze'}).then(a=>{watchJob(a);aiPoll();}).catch(e=>toast(e.message));
   aiPoll(true);
   markBusy();
@@ -4656,7 +4768,7 @@ async function aiPoll(first){
   clearTimeout(aiTimer);const el=$('#aist'),b=$('#aigo');if(!el||view!=='project')return;
   let a;try{a=await api('/api/ai');}catch(e){return;}
   b.disabled=a.running;const b2=$('#aian');if(b2&&a.running)b2.disabled=true;
-  const bb=$('#aibatch');if(bb)bb.disabled=a.running;const sp=$('#aistop');if(sp)sp.style.display=a.running&&a.mode==='batch'?'':'none';
+  const bb=$('#aibatch');if(bb)bb.disabled=a.running;const sp=$('#aistop');if(sp)sp.style.display=a.running?'':'none';if(a.usage)showUsage(a.usage);
   app.querySelectorAll('.write').forEach(w=>w.disabled=a.running);
   el.textContent=a.running?a.step:a.error?'⚠ '+a.error:(first===true?'':a.step+(a.cost?` · $${a.cost.toFixed(2)}`:''));
   const ts=$('#tabst');if(ts)ts.innerHTML=a.running?'<span class="spin sm"></span> '+esc(a.step):'';
@@ -4692,21 +4804,33 @@ async function pollJob(){
   notice(msg,job);
   if(document.hidden&&window.Notification&&Notification.permission==='granted')new Notification('PhotoFlow',{body:msg});
 }
-function batchDialog(P){
+function usageText(u){if(!u||!u.ok)return '';
+  return `Claude 额度：5 小时 <b class="${u.session>=80?'warnc':''}">${Math.round(u.session)}%</b>${u.session_reset?`（${esc(u.session_reset)} 重置）`:''}${u.week!=null?` · 本周 <b class="${u.week>=80?'warnc':''}">${Math.round(u.week)}%</b>`:''}`;}
+function showUsage(u){const el=$('#usage');if(el)el.innerHTML=usageText(u);}
+async function batchDialog(P){
   let el=$('#pk');if(!el){el=document.createElement('div');el.id='pk';document.body.appendChild(el);}
-  const w=+(localStorage.getItem('pf_batchw')||4);el.style.display='flex';
+  const w=+(localStorage.getItem('pf_batchw')||4),cap=localStorage.getItem('pf_cap')||'90',wcap=localStorage.getItem('pf_wcap')||'90';
+  el.style.display='flex';el.innerHTML='<div class="pkbox" style="width:min(560px,94vw)"><div class="sub">Reading your Claude usage…</div></div>';
+  let u={ok:false};try{u=await api('/api/usage?age=15');}catch(e){}
+  showUsage(u);
   el.innerHTML=`<div class="pkbox tebox" style="width:min(560px,94vw)"><div class="bar-row"><b>🔋 用完剩余额度</b><button id="bx" style="margin-left:auto">Cancel</button></div>
-    <div class="sub">AI 会不停地重新配组（每轮 3 组），直到这 5 小时的额度用完，或者你点 ⏹ 停下。新的组都放在 🧠 AI 推荐，永久保留。</div>
-    <label class="sub">同时跑几个</label><select id="bw">${[1,2,3,4,5,6,7,8].map(n=>`<option ${n===w?'selected':''}>${n}</option>`).join('')}</select>
-    <div class="sub">越多越快：4 个 ≈ 快 4 倍。太多会被 Claude 限流——遇到「忙」会自动等一会再试，只有额度真正用完才停。</div>
-    <label class="sub">最多几轮（留空 = 跑到额度用完）</label><input id="br" placeholder="留空 = 跑到额度用完" inputmode="numeric">
-    <div class="sub" style="color:var(--edit)">⚠ 也会消耗每周额度——周额度用完后，这周其他 Claude 使用（包括和 Claude Code 对话）也会受限。<br>跑的时候 Mac 会保持唤醒（屏幕可以关，别合盖，最好插电源）；其他 AI 功能要等它停下。</div>
+    <div class="sub">AI 会不停地重新配组（每轮 3 组），到你设的上限、额度用完，或者你点 ⏹ 立刻停下为止。新的组都放在 🧠 AI 推荐，永久保留。</div>
+    <div>${u.ok?usageText(u):'<span class="warnc">读不到 Claude 的用量（可能不是订阅账号）– 只能按轮数，或跑到额度用完</span>'}</div>
+    <div class="bar-row"><label class="sub">5 小时额度用到</label><input id="bc" type="number" min="1" max="100" value="${cap}" style="width:70px" ${u.ok?'':'disabled'}><span class="sub">% 就停</span>
+      <label class="sub" style="margin-left:12px">本周最多到</label><input id="bwc" type="number" min="1" max="100" value="${wcap}" style="width:70px" ${u.ok?'':'disabled'}><span class="sub">%</span></div>
+    <div class="sub">PhotoFlow 每隔半分钟查一次用量，并按每轮大约用多少，提前停下来，尽量不超过你设的百分比。留空 = 不设上限。</div>
+    <div class="bar-row"><label class="sub">同时跑几个</label><select id="bw">${[1,2,3,4,5,6,7,8].map(n=>`<option ${n===w?'selected':''}>${n}</option>`).join('')}</select>
+      <label class="sub" style="margin-left:12px">最多几轮</label><input id="br" placeholder="不限" inputmode="numeric" style="width:80px"></div>
+    <div class="sub">越多越快：4 个 ≈ 快 4 倍。遇到 Claude「忙」会自动等一会再试。</div>
+    <div class="sub" style="color:var(--edit)">跑的时候 Mac 会保持唤醒（屏幕可以关，别合盖，最好插电源）；其他 AI 功能要等它停下。</div>
     <div class="bar-row"><button id="bgo" class="primary">🔋 开始</button></div></div>`;
   el.onclick=e=>{if(e.target===el)el.style.display='none';};
   el.querySelector('#bx').onclick=()=>el.style.display='none';
   el.querySelector('#bgo').onclick=()=>{const workers=+el.querySelector('#bw').value,rounds=parseInt(el.querySelector('#br').value)||0;
-    localStorage.setItem('pf_batchw',workers);el.style.display='none';
-    api('/api/ai-batch',{name:P.name,rounds,workers}).then(a=>{watchJob(a);aiPoll();toast(`🔋 开始了 – ${workers} 个同时跑，新的组会出现在 🧠 AI 推荐`,4000);}).catch(e=>toast(e.message));};
+    const c=u.ok?el.querySelector('#bc').value.trim():'',wc=u.ok?el.querySelector('#bwc').value.trim():'';
+    localStorage.setItem('pf_batchw',workers);if(u.ok){localStorage.setItem('pf_cap',c);localStorage.setItem('pf_wcap',wc);}
+    api('/api/ai-batch',{name:P.name,rounds,workers,cap:+c||null,week_cap:+wc||null}).then(a=>{el.style.display='none';watchJob(a);aiPoll();
+      toast(`🔋 开始了 – ${workers} 个同时跑${+c?`，5 小时额度到 ${c}% 就停`:''}`,4000);}).catch(e=>toast(e.message,6000));};
 }
 async function batchCount(){if(view!=='project'||!PRJ)return;
   try{const P2=await api('/api/project?name='+encodeURIComponent(PRJ.name));const t=app.querySelector('#ptabs [data-t="ai"] .n');
