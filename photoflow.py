@@ -4074,6 +4074,9 @@ span.st-raw,span.st-editing,span.st-done{padding:0 5px;border-radius:3px;font-si
 .dtag{font-size:10px;color:#000;background:#ffd24d;border-radius:3px;padding:0 4px}
 .vcform .draft{border-color:#ffd24d!important;background:rgba(255,210,77,.08)!important}
 .vbanner{display:flex;gap:8px;align-items:center;padding:8px 10px;border-radius:8px;background:rgba(255,210,77,.12);color:#ffd24d;font-size:13px}
+.vsum{margin:4px 0 6px;font-size:12px;color:var(--dim)}
+.vsum b{color:var(--text);font-weight:600}
+.warnc{color:#ff8a65}
 </style></head><body><div id="app"></div><div class="toast" id="toast"></div>
 <script>
 const $=(s,e=document)=>e.querySelector(s);
@@ -4454,12 +4457,12 @@ async function pollJob(){
   if(!AIJOB)return;let a;try{a=await api('/api/ai');}catch(e){JOBT=setTimeout(pollJob,3000);return;}
   if(a.running&&a.job===AIJOB.job){markBusy(a.step);JOBT=setTimeout(pollJob,1500);return;}
   const job=AIJOB;AIJOB=null;markBusy();
-  if(a.error&&a.job===job.job){notice(`⚠ ${JOBNAME[job.mode]||'AI'} failed: ${a.error}`,job);if(job.set)refreshVersions(job.set,true);return;}
+  if(a.error&&a.job===job.job){notice(`⚠ ${JOBNAME[job.mode]||'AI'} failed: ${a.error}`,job);if(job.set)refreshVersions(job.set,true,true);return;}
   // refresh what changed – in place, without jumping
   let P2=null;try{P2=await api('/api/project?name='+encodeURIComponent(job.project));}catch(e){}
   const here=view==='project'&&PRJ&&PRJ.name===job.project;
   if(P2&&here){
-    if(job.set){const set=(P2.roll||[]).concat(P2.suggestions,P2.trash||[]).find(x=>x.id===job.set);if(set)replaceSet(set);refreshVersions(job.set,true);}
+    if(job.set){const set=(P2.roll||[]).concat(P2.suggestions,P2.trash||[]).find(x=>x.id===job.set);if(set)replaceSet(set);refreshVersions(job.set,true,true);}
     else{const d=app.querySelector('.dash'),y=d?d.scrollTop:0;await openProject(job.project);const d2=app.querySelector('.dash');if(d2)d2.scrollTop=y;}
   }
   const cost=a.cost?` · $${a.cost.toFixed(2)}`:'';
@@ -4519,57 +4522,91 @@ async function openVersions(id){
   drawVersions(el,id,d);
   refreshEdits(true);
 }
+function vCellHTML(r,pl){const c=r.cells[pl.id];
+  const ar=pl.ratio?`aspect-ratio:${pl.ratio[0]}/${pl.ratio[1]}`:(r.msize?`aspect-ratio:${r.msize[0]}/${r.msize[1]}`:'aspect-ratio:3/4');
+  if(c.mode==='missing')return `<div class="vc miss" style="${ar}" data-p="${esc(r.id)}" data-pl="${pl.id}"><span>缺母版<br><small>export from Pixelmator to 03_Export</small></span></div>`;
+  const badge=c.mode==='crop'?(c.adjusted?'裁切 · 已调整':'自动裁切'):(c.chosen?'你选的文件':c.detected?'你的版本（按比例识别）':'母版原图');
+  const inner=c.mode==='crop'?`<div class="vcrop" style="${cropStyle(c,c.file)}"></div>`:`<img src="/fimg?f=${encodeURIComponent(c.file)}&px=700">`;
+  return `<div class="vc ${c.mode}" style="${ar}" data-p="${esc(r.id)}" data-pl="${pl.id}" title="Click: adjust crop · Right-click: choose your own file…">${inner}<span class="vb">${badge}</span></div>`;}
+function vMasterHTML(r,i){return `<div class="vm" data-row="${esc(r.id)}"><div class="vidx">${i+1}</div>${r.master?`<img data-vm="${esc(r.id)}" title="Right-click: open in Pixelmator…" src="/fimg?f=${encodeURIComponent(r.master)}&px=400">`:'<div class="vc miss"><span>—</span></div>'}
+      <div class="sub">${esc(r.stem)} · <span class="${STATE_LBL[r.state][1]}">${STATE_LBL[r.state][0]}</span></div></div>`;}
+let CARD_PREVIEW=null;
 function drawVersions(el,id,d){
   const s=d.set,sel=JSON.parse(localStorage.getItem('pf_plats')||'["xhs","ig"]');
-  const cell=(r,pl)=>{const c=r.cells[pl.id];
-    const ar=pl.ratio?`aspect-ratio:${pl.ratio[0]}/${pl.ratio[1]}`:(r.msize?`aspect-ratio:${r.msize[0]}/${r.msize[1]}`:'aspect-ratio:3/4');
-    if(c.mode==='missing')return `<div class="vc miss" style="${ar}" data-p="${r.id}" data-pl="${pl.id}"><span>缺母版<br><small>export from Pixelmator to 03_Export</small></span></div>`;
-    const badge=c.mode==='crop'?(c.adjusted?'裁切 · 已调整':'自动裁切'):(c.chosen?'你选的文件':c.detected?'你的版本（按比例识别）':'母版原图');
-    const inner=c.mode==='crop'?`<div class="vcrop" style="${cropStyle(c,c.file)}"></div>`:`<img src="/fimg?f=${encodeURIComponent(c.file)}&px=700">`;
-    return `<div class="vc ${c.mode}" style="${ar}" data-p="${r.id}" data-pl="${pl.id}" title="Click: adjust crop · Right-click: choose your own file…">${inner}<span class="vb">${badge}</span></div>`;};
-  const allDone=d.rows.every(r=>r.state==='done');
+  const nDone=()=>d.rows.filter(r=>r.state==='done').length;
   el.innerHTML=`<div class="verbox">
    <div class="bar-row"><b style="font-size:15px">🖼 ${esc(s.title||s.theme||'成图')}</b>
-    <span class="sub">${d.rows.filter(r=>r.state==='done').length}/${d.rows.length} 已修完</span>
+    <span class="sub" id="vdone"></span>
     <label class="sub" style="margin-left:auto">第 <input id="vno" value="${esc(s.post_no||'')}" placeholder="N" style="width:44px"> 篇</label>
     <button id="vclose">Close</button></div>
    ${d.magick?'':'<div class="sub" style="color:var(--edit)">ImageMagick not found – exports fall back to macOS sips (4:2:0, no ICC).</div>'}
    <div id="vcard" class="vcard"></div>
    <div class="vtable" style="grid-template-columns:150px repeat(${d.platforms.length},1fr)">
     <div class="vh">母版 · Master</div>${d.platforms.map(pl=>`<label class="vh"><input type="checkbox" class="vpl" value="${pl.id}" ${sel.includes(pl.id)?'checked':''}> ${pl.name} <span class="sub">${pl.label}</span></label>`).join('')}
-    ${d.rows.map((r,i)=>`<div class="vm"><div class="vidx">${i+1}</div>${r.master?`<img data-vm="${esc(r.id)}" title="Right-click: open in Pixelmator…" src="/fimg?f=${encodeURIComponent(r.master)}&px=400">`:'<div class="vc miss"><span>—</span></div>'}
-      <div class="sub">${esc(r.stem)} · <span class="${STATE_LBL[r.state][1]}">${STATE_LBL[r.state][0]}</span></div></div>
-      ${d.platforms.map(pl=>cell(r,pl)).join('')}`).join('')}
+    ${d.rows.map((r,i)=>vMasterHTML(r,i)+d.platforms.map(pl=>vCellHTML(r,pl)).join('')).join('')}
    </div>
    <div class="sub" style="margin:4px 0 8px">Your own versions win: export a 3:4 / 4:5 version yourself into 03_Export (any name starting with the photo’s file name) and it is picked up automatically – or right-click a cell to choose a file. Otherwise PhotoFlow crops the master (click to adjust). Files that need no crop are copied exactly as they are (no second compression); crops are rendered at full resolution, JPEG 97, 4:4:4, ICC kept.</div>
-   <div class="bar-row"><button id="vexport" class="primary">📤 导出到发布文件夹</button>
-    ${(s.exports||[]).length?`<button id="vopen">Open last export</button><span class="sub">last: ${esc((s.exports[s.exports.length-1].folder||'').split('/').slice(-1)[0])}</span>`:''}
-    ${allDone?'':'<span class="sub" style="color:var(--edit)">Some photos aren’t finished yet – they’ll be exported from what exists.</span>'}</div>
+   <div id="vsum" class="vsum"></div>
+   <div class="bar-row"><button id="vexport" class="primary">📤 导出到发布文件夹</button><span id="vlast" class="bar-row" style="margin:0"></span><span id="vnotdone" class="sub" style="color:var(--edit)"></span></div>
   </div>`;
-  const reload=r=>{if(r)drawVersions(el,id,r);};
-  loadCard(el,id,d);
-  el.querySelectorAll('img[data-vm]').forEach(im=>{const r=d.rows.find(x=>x.id===im.dataset.vm);
-    im.oncontextmenu=e=>photoMenu(e,{id:r.id,shoot:r.shoot,stem:r.stem},id,{close:()=>{el.style.display='none';},removed:()=>refreshVersions(id,true)});});
-  el.querySelector('#vclose').onclick=()=>{el.style.display='none';};
-  el.querySelectorAll('.vpl').forEach(c=>c.onchange=()=>localStorage.setItem('pf_plats',JSON.stringify([...el.querySelectorAll('.vpl:checked')].map(x=>x.value))));
-  el.querySelectorAll('.vc[data-pl]').forEach(c=>{
-    const row=d.rows.find(r=>r.id===c.dataset.p),pl=d.platforms.find(p=>p.id===c.dataset.pl),cc=row.cells[pl.id];
-    c.onclick=()=>{if(pl.ratio&&row.master)openCropper(row,pl,cc.mode==='crop'?cc.crop:null,crop=>api('/api/version',{name:PRJ.name,set:id,photo:row.id,platform:pl.id,mode:'crop',crop}).then(reload).catch(e=>toast(e.message)));};
+  const findCell=(rid,pid)=>[...el.querySelectorAll('.vc[data-pl]')].find(c=>c.dataset.p===rid&&c.dataset.pl===pid);
+  const bindMaster=im=>{if(!im)return;const r=d.rows.find(x=>x.id===im.dataset.vm);
+    im.oncontextmenu=e=>photoMenu(e,{id:r.id,shoot:r.shoot,stem:r.stem},id,{close:()=>{el.style.display='none';},removed:()=>refreshVersions(id,true)});};
+  const bindCell=c=>{if(!c)return;
+    const row=d.rows.find(r=>r.id===c.dataset.p),pl=d.platforms.find(p=>p.id===c.dataset.pl),cc=()=>row.cells[pl.id];
+    c.onclick=()=>{if(pl.ratio&&row.master)openCropper(row,pl,cc().mode==='crop'?cc().crop:null,crop=>api('/api/version',{name:PRJ.name,set:id,photo:row.id,platform:pl.id,mode:'crop',crop}).then(r=>{reload(r);toast('Crop saved');}).catch(e=>toast(e.message)));};
     c.oncontextmenu=e=>{e.preventDefault();pmenu(e,`${row.stem} · ${pl.name}`,[
       ['选择我自己的文件…',()=>{toast('Choose the file in the dialog (it may open behind this window)');api('/api/version-choose',{name:PRJ.name,set:id,photo:row.id,platform:pl.id}).then(reload).catch(e=>toast(e.message));}],
       ...(pl.ratio&&row.master?[['从母版裁切 · 调整裁切框',()=>c.onclick()],['恢复自动（识别你的版本 / 自动裁切）',()=>api('/api/version',{name:PRJ.name,set:id,photo:row.id,platform:pl.id,mode:'auto'}).then(reload).catch(e=>toast(e.message))]]:[]),
-      ...(cc.file?[null,['Show in Finder',()=>api('/api/open',{shoot:row.shoot,stem:row.stem,app:'finder',which:'auto'}).catch(()=>{})]]:[])]);};
-  });
-  el.querySelector('#vexport').onclick=async()=>{const b=el.querySelector('#vexport');const plats=[...el.querySelectorAll('.vpl:checked')].map(x=>x.value);
-    if(!plats.length){toast('Pick at least one platform');return;}
+      ...(cc().file?[null,['Show in Finder',()=>api('/api/open',{shoot:row.shoot,stem:row.stem,app:'finder',which:'auto'}).catch(()=>{})]]:[])]);};};
+  const status=()=>{const ex=d.set.exports||[],box=el.querySelector('#vlast');
+    box.innerHTML=ex.length?`<button id="vopen">Open last export</button><span class="sub">last: ${esc((ex[ex.length-1].folder||'').split('/').slice(-1)[0])}</span>`:'';
+    const vo=box.querySelector('#vopen');if(vo)vo.onclick=()=>api('/api/open-folder',{folder:ex[ex.length-1].folder}).catch(e=>toast(e.message));
+    el.querySelector('#vdone').textContent=`${nDone()}/${d.rows.length} 已修完`;
+    el.querySelector('#vnotdone').textContent=nDone()===d.rows.length?'':'Some photos aren’t finished yet – they’ll be exported from what exists.';};
+  // what the export will write – and a warning when the cover / info card would be left out
+  const plats=()=>[...el.querySelectorAll('.vpl:checked')].map(x=>x.value);
+  const cardsOn=()=>{const t=CARD&&CARD.template;return {cov:!!(t&&t.cover.enabled),inf:!!(t&&t.info.enabled)};};
+  const sumUp=()=>{const box=el.querySelector('#vsum');if(!box)return;const P=plats(),n=d.rows.length,{cov,inf}=cardsOn();
+    const parts=P.map(pid=>{const pl=d.platforms.find(p=>p.id===pid);
+      if(pid==='xhs')return `<b>${esc(pl.name)}</b>：${[cov?'带字封面':'',`${n} 张 ${pl.label}`,inf?'信息卡':'',(d.set.caption||d.set.title)?'文案 .txt':''].filter(Boolean).join(' + ')}`;
+      return `<b>${esc(pl.name)}</b>：${n} 张${pl.ratio?' '+pl.label:' 原图'}`;});
+    box.innerHTML=(parts.length?'这次会导出 → '+parts.join(' · '):'<span class="warnc">还没勾选平台</span>')
+      +(!P.includes('xhs')&&(cov||inf)?`<div class="warnc">⚠ 带字封面和信息卡只会导出到「小红书」– 现在没有勾选小红书</div>`:'');};
+  el._sum=sumUp;
+  // apply new data in place: only the cells / rows that changed are redrawn (no jump, the card panel stays)
+  const patch=(nd,withCard)=>{
+    if(nd.rows.map(r=>r.id).join('\n')!==d.rows.map(r=>r.id).join('\n')){
+      const b=el.querySelector('.verbox'),y=b?b.scrollTop:0;drawVersions(el,id,nd);const b2=el.querySelector('.verbox');if(b2)b2.scrollTop=y;return;}
+    let cover=false;
+    nd.rows.forEach((nr,i)=>{const or=d.rows[i];
+      const head=nr.master!==or.master||nr.state!==or.state;
+      const pls=d.platforms.filter(pl=>JSON.stringify(nr.cells[pl.id])!==JSON.stringify(or.cells[pl.id]));
+      Object.assign(or,nr);
+      if(head){const m=[...el.querySelectorAll('.vm[data-row]')].find(x=>x.dataset.row===or.id);
+        if(m){m.outerHTML=vMasterHTML(or,i);bindMaster([...el.querySelectorAll('img[data-vm]')].find(x=>x.dataset.vm===or.id));}cover=true;}
+      pls.forEach(pl=>{const c=findCell(or.id,pl.id);if(c){c.outerHTML=vCellHTML(or,pl);bindCell(findCell(or.id,pl.id));}if(pl.id==='xhs')cover=true;});});
+    d.set=nd.set;status();sumUp();
+    if(withCard)loadCard(el,id,d).then(sumUp);else if(cover&&CARD_PREVIEW)CARD_PREVIEW();};
+  el._patch=patch;
+  const reload=r=>{if(r)patch(r);};
+  status();
+  loadCard(el,id,d).then(sumUp);
+  el.querySelectorAll('img[data-vm]').forEach(bindMaster);
+  el.querySelectorAll('.vc[data-pl]').forEach(bindCell);
+  el.querySelector('#vclose').onclick=()=>{el.style.display='none';};
+  el.querySelectorAll('.vpl').forEach(c=>c.onchange=()=>{localStorage.setItem('pf_plats',JSON.stringify(plats()));sumUp();});
+  el.querySelector('#vexport').onclick=async()=>{const b=el.querySelector('#vexport');const P=plats(),{cov,inf}=cardsOn();
+    if(!P.length){toast('Pick at least one platform');return;}
+    if(!P.includes('xhs')&&(cov||inf)&&!confirm('带字封面和信息卡只会导出到「小红书」，现在没有勾选小红书。\n不导出封面和信息卡，继续吗？'))return;
     b.disabled=true;b.textContent='Exporting… (full resolution, may take a little while)';
-    try{if(plats.includes('xhs'))await prepareCards(id,d,m=>b.textContent=m);
+    try{if(P.includes('xhs'))await prepareCards(id,d,m=>b.textContent=m);
       b.textContent='Exporting photos…';
-      const r=await api('/api/export-set',{name:PRJ.name,set:id,platforms:plats,post_no:el.querySelector('#vno').value.trim()});
+      const r=await api('/api/export-set',{name:PRJ.name,set:id,platforms:P,post_no:el.querySelector('#vno').value.trim()});
       toast(`Exported ${r.files} files${r.copied?` (${r.copied} copied as-is)`:''} → ${r.folder}${r.missing.length?` · missing: ${r.missing.length}`:''}`,6000);
       reload(await api(`/api/versions?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(id)}`));}
-    catch(e){toast(e.message);b.disabled=false;b.textContent='📤 导出到发布文件夹';}};
-  const vo=el.querySelector('#vopen');if(vo)vo.onclick=()=>api('/api/open-folder',{folder:s.exports[s.exports.length-1].folder}).catch(e=>toast(e.message));
+    catch(e){toast(e.message);}
+    b.disabled=false;b.textContent='📤 导出到发布文件夹';};
 }
 function openCropper(row,pl,crop,save){
   let el=$('#crp');if(!el){el=document.createElement('div');el.id='crp';document.body.appendChild(el);}
@@ -4718,7 +4755,8 @@ async function loadCard(el,id,d){
       for(const [k,cv] of Object.entries(out)){const im=document.createElement('img');im.src=cv.toDataURL('image/jpeg',0.85);im.title=k;box.querySelector('#cprev').appendChild(im);}
       msg.textContent='Preview (low-res). Export renders at full resolution.'+fontNote();}
     catch(e){msg.textContent='⚠ '+e.message;}};
-  const changed=()=>{CARD_DIRTY=true;read();box.querySelectorAll('[data-k]').forEach(x=>{if(x.dataset.k){x.classList.toggle('draft',isDraft(x.dataset.k));}});
+  CARD_PREVIEW=preview;
+  const changed=()=>{CARD_DIRTY=true;read();if(el._sum)el._sum();box.querySelectorAll('[data-k]').forEach(x=>{if(x.dataset.k){x.classList.toggle('draft',isDraft(x.dataset.k));}});
     clearTimeout(CARDT);CARDT=setTimeout(()=>{preview();saveCard(id,false).then(()=>{CARD_DIRTY=false;});},500);};
   box.querySelectorAll('input,textarea,select').forEach(x=>x.addEventListener(x.type==='checkbox'||x.tagName==='SELECT'?'change':'input',changed));
   el.querySelector('#vno').addEventListener('input',changed);
@@ -4810,7 +4848,6 @@ let ESIG={},ESBUSY=false,VPEND=null,CARD_DIRTY=false;
 async function refreshEdits(force){
   if(ESBUSY||view!=='project'||!PRJ||document.hidden)return;
   const vo=$('#ver'),vopen=!!(vo&&vo.style.display==='flex');
-  if(VPEND)refreshVersions(VPEND);
   if(!force&&!vopen&&PTAB!=='queued'&&PTAB!=='ready')return;
   ESBUSY=true;
   try{const r=await api('/api/edit-states?name='+encodeURIComponent(PRJ.name));
@@ -4821,13 +4858,10 @@ async function refreshEdits(force){
     }}catch(e){}
   ESBUSY=false;
 }
-async function refreshVersions(id,force){
-  const el=$('#ver');if(!el||el.style.display!=='flex'||el.dataset.set!==id){if(VPEND===id)VPEND=null;return;}
-  const a=document.activeElement;
-  if(!force&&(CARD_DIRTY||(a&&el.contains(a)&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)))){VPEND=id;return;}  // typing – later
-  VPEND=null;
+async function refreshVersions(id,force,withCard){
+  const el=$('#ver');if(!el||el.style.display!=='flex'||el.dataset.set!==id)return;
   try{const d=await api(`/api/versions?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(id)}`);
-    const b=el.querySelector('.verbox'),y=b?b.scrollTop:0;drawVersions(el,id,d);const b2=el.querySelector('.verbox');if(b2)b2.scrollTop=y;}catch(e){}
+    if(el._patch)el._patch(d,withCard);else drawVersions(el,id,d);}catch(e){}
 }
 setInterval(()=>refreshEdits(false),4000);
 window.addEventListener('focus',()=>refreshEdits(true));
