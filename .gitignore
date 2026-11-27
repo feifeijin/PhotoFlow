@@ -1,0 +1,9 @@
+# runtime data (personal, changes all the time)
+state.json
+projects.json
+history.jsonl
+snapshot.json
+# old manual backups
+*.bak-*
+__pycache__/
+.DS_Store

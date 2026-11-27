@@ -1,0 +1,4804 @@
+#!/usr/bin/env python3
+"""PhotoFlow - cull RAW shoots and track them through
+01_Import -> 02_Working/Raw -> 02_Working/PImages -> 03_Export.
+
+Runs locally (http://127.0.0.1:8765), Python 3 standard library only.
+Never deletes or moves anything: picks are COPIED into 02_Working/Raw.
+Also watches /Volumes and imports new files from camera cards into 01_Import.
+"""
+import base64
+import hashlib
+import math
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+import urllib.parse
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.environ.get("PHOTOFLOW_ROOT") or os.path.dirname(APP_DIR)
+IMPORT = os.path.join(ROOT, "01_Import")
+RAW = os.path.join(ROOT, "02_Working", "Raw")
+EDITED = os.path.join(ROOT, "02_Working", "PImages")
+EXPORT_DIRS = [os.path.join(ROOT, "03_Export"), os.path.join(ROOT, "05_Distribute")]
+STATE = os.path.join(APP_DIR, "state.json")
+HISTORY = os.path.join(APP_DIR, "history.jsonl")
+SNAPSHOT = os.path.join(APP_DIR, "snapshot.json")
+SESSION_GAP = 2 * 3600  # saves less than 2h apart count as one edit session
+if os.environ.get("PHOTOFLOW_CACHE"):
+    CACHE = os.environ["PHOTOFLOW_CACHE"]
+elif sys.platform == "darwin":
+    CACHE = os.path.expanduser("~/Library/Caches/PhotoFlow")
+else:
+    CACHE = os.path.join(APP_DIR, ".cache")
+PORT = int(os.environ.get("PHOTOFLOW_PORT", "8765"))
+HAVE_SIPS = shutil.which("sips") is not None
+
+RAW_EXT = {".arw", ".dng", ".cr3", ".cr2", ".nef", ".raf", ".rw2", ".orf"}
+IMG_EXT = RAW_EXT | {".jpg", ".jpeg", ".heic", ".heif", ".png", ".tif", ".tiff"}
+VID_EXT = {".mp4", ".mov", ".m4v"}  # formats the browser can play (Sony XAVC S, phones)
+VID_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime"}
+KEY_RE = re.compile(r"^_?([A-Za-z]{3,4}_?\d{4,5}|\d{8}_\d{6})")
+DATE_RE = re.compile(r"^(?:20)?(\d{6})")
+LOCK = threading.Lock()
+HIST_LOCK = threading.Lock()
+PART = ".photoflow-part"
+EXPORT_MERGE = 600   # re-writes of the same export file within 10 min = one export
+SAVE_THROTTLE = 300  # log at most one save per edited file every 5 min (autosave)
+_LAST_LOGGED = {}
+JOBS = {}
+
+
+# ---------------------------------------------------------------- helpers
+def key_of(name):
+    """DSC07496.ARW / DSC07496.pxd / 'DSC05326　10m.jpg' -> DSC07496"""
+    stem = os.path.splitext(name)[0]
+    m = KEY_RE.match(stem)
+    return (m.group(1) if m else stem).upper()
+
+
+def date_of(folder):
+    m = DATE_RE.match(folder)
+    return m.group(1) if m else ""
+
+
+def nfc(s):
+    return unicodedata.normalize("NFC", s or "")
+
+
+def resolve_shoot(name):
+    """Match a shoot name regardless of Unicode normalization (macOS uses NFD)."""
+    want = nfc(name)
+    for d in subdirs(IMPORT):
+        if nfc(d) == want:
+            return d
+    raise KeyError("Unknown shoot")
+
+
+def subdirs(d):
+    try:
+        return sorted(n for n in os.listdir(d)
+                      if not n.startswith((".", "_")) and os.path.isdir(os.path.join(d, n)))
+    except OSError:
+        return []
+
+
+def list_images(d):
+    """{stem: [file names]} for image files directly inside d."""
+    out = {}
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for n in names:
+        if n.startswith("."):
+            continue
+        stem, ext = os.path.splitext(n)
+        if ext.lower() in IMG_EXT and os.path.isfile(os.path.join(d, n)):
+            out.setdefault(stem, []).append(n)
+    for files in out.values():
+        files.sort(key=lambda f: (os.path.splitext(f)[1].lower() not in RAW_EXT, f))
+    return out
+
+
+def list_videos(d, taken=()):
+    """{stem: relpath} for video files in d and one folder level below (e.g. <shoot>/Videos/C0349.MP4).
+    A video whose stem clashes with a photo (iPhone Live Photo IMG_1234.HEIC + .MOV) keeps its extension."""
+    out = {}
+    for sub in [""] + subdirs(d):
+        full = os.path.join(d, sub) if sub else d
+        try:
+            names = sorted(os.listdir(full))
+        except OSError:
+            continue
+        for n in names:
+            if n.startswith("."):
+                continue
+            stem, ext = os.path.splitext(n)
+            if ext.lower() not in VID_EXT or not os.path.isfile(os.path.join(full, n)):
+                continue
+            k = n if stem in taken else stem
+            if k in out:
+                k = sub + "/" + n
+            out.setdefault(k, os.path.join(sub, n) if sub else n)
+    return out
+
+
+def video_path(shoot, stem):
+    d = os.path.join(IMPORT, shoot)
+    vids = list_videos(d, set(list_images(d)))
+    rel = vids.get(stem) or next((v for k, v in vids.items() if nfc(k) == nfc(stem)), None)
+    return os.path.join(d, rel) if rel else None
+
+
+def file_keys(d):
+    try:
+        return {key_of(n) for n in os.listdir(d)
+                if not n.startswith(".") and not n.endswith(PART) and os.path.isfile(os.path.join(d, n))}
+    except OSError:
+        return set()
+
+
+def best_match(keys, date, candidates):
+    best, best_score = None, 0
+    for name, (ks, dt) in candidates.items():
+        score = len(keys & ks) * 10 + (5 if date and dt == date else 0)
+        if score > best_score:
+            best, best_score = name, score
+    return best
+
+
+# ---------------------------------------------------------------- state
+def load_state():
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            st = json.load(f)
+            st.setdefault("shoots", {})
+            return st
+    except (OSError, ValueError):
+        return {"shoots": {}}
+
+
+def save_state(st):
+    data = json.dumps(st, ensure_ascii=False, indent=1)
+    tmp = STATE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(data)
+        os.replace(tmp, STATE)
+    except OSError:
+        with open(STATE, "w", encoding="utf-8") as f:
+            f.write(data)
+
+
+def shoot_state(st, name):
+    ss = st["shoots"].setdefault(name, {})
+    ss.setdefault("picks", [])
+    ss.setdefault("rejects", [])
+    ss.setdefault("done", False)
+    ss.setdefault("boxes", {})
+    return ss
+
+
+# ---------------------------------------------------------------- scan
+def scan():
+    shoots = subdirs(IMPORT)
+    imports = {s: list_images(os.path.join(IMPORT, s)) for s in shoots}
+    videos = {s: list_videos(os.path.join(IMPORT, s), set(imports[s])) for s in shoots}
+    import_keys = {s: {key_of(stem) for stem in imports[s]} for s in shoots}
+
+    raw_dirs = {d: (file_keys(os.path.join(RAW, d)), date_of(d)) for d in subdirs(RAW)}
+    ed_dirs = {d: (file_keys(os.path.join(EDITED, d)), date_of(d)) for d in subdirs(EDITED)}
+
+    shoot_cands = {s: (import_keys[s], date_of(s)) for s in shoots}
+    raw_owner = {}
+    raw_map = {s: [] for s in shoots}
+    for d, (ks, dt) in raw_dirs.items():
+        s = best_match(ks, dt, shoot_cands)
+        if s:
+            raw_owner[d] = s
+            raw_map[s].append(d)
+    ed_map = {s: [] for s in shoots}
+    for d, (ks, dt) in ed_dirs.items():
+        r = best_match(ks, dt, raw_dirs)
+        s = raw_owner.get(r) if r else None
+        if not s:
+            s = best_match(ks, dt, shoot_cands)
+        if s:
+            ed_map[s].append(d)
+
+    exported = set()
+    for root in EXPORT_DIRS:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [n for n in dirnames if not n.startswith(".")]
+            exported.update(key_of(n) for n in filenames if not n.startswith("."))
+
+    ctx = {"shoots": shoots, "imports": imports, "videos": videos, "raw_dirs": raw_dirs, "ed_dirs": ed_dirs,
+           "raw_map": raw_map, "ed_map": ed_map, "exported": exported}
+    try:
+        record_history(ctx)
+    except Exception as e:  # history must never break the app
+        print("history error:", e)
+    return ctx
+
+
+# ---------------------------------------------------------------- history / lineage
+def iso(ts):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def stage_files(ctx):
+    """(event, relpath, abspath, key, shoot) for every file in Working/Raw, PImages and Export."""
+    raw_owner = {d: s for s, ds in ctx["raw_map"].items() for d in ds}
+    ed_owner = {d: s for s, ds in ctx["ed_map"].items() for d in ds}
+    work_owner = {}
+    for d, (ks, _) in ctx["raw_dirs"].items():
+        for k in ks:
+            work_owner.setdefault(k, raw_owner.get(d))
+    for base, dirs, ev, owner in ((RAW, ctx["raw_dirs"], "copied", raw_owner),
+                                  (EDITED, ctx["ed_dirs"], "edited", ed_owner)):
+        for d in dirs:
+            full = os.path.join(base, d)
+            try:
+                names = os.listdir(full)
+            except OSError:
+                continue
+            for n in names:
+                if n.startswith(".") or n.endswith(PART):
+                    continue
+                ab = os.path.join(full, n)
+                if os.path.isfile(ab):
+                    k = key_of(n)
+                    yield ev, os.path.relpath(ab, ROOT), ab, k, owner.get(d) or work_owner.get(k)
+    for root in EXPORT_DIRS:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [n for n in dirnames if not n.startswith(".")]
+            for n in filenames:
+                if n.startswith("."):
+                    continue
+                ab = os.path.join(dirpath, n)
+                k = key_of(n)
+                yield "exported", os.path.relpath(ab, ROOT), ab, k, work_owner.get(k)
+
+
+def record_history(ctx):
+    """Diff the Working/Edited/Export folders against the last snapshot and log what changed."""
+    with HIST_LOCK:
+        try:
+            with open(SNAPSHOT, encoding="utf-8") as f:
+                snap = json.load(f)
+        except (OSError, ValueError):
+            snap = None
+        first = snap is None
+        snap = snap or {}
+        new, events = {}, []
+        for ev, rel, ab, k, shoot in stage_files(ctx):
+            try:
+                st = os.stat(ab)
+            except OSError:
+                continue
+            sig = [int(st.st_mtime), st.st_size]
+            new[rel] = sig
+            old = snap.get(rel)
+            if old is not None and (old[0] == sig[0] or ev == "copied"):
+                continue
+            if ev == "copied":  # copy keeps the camera mtime, so use creation time
+                ts = getattr(st, "st_birthtime", None) or (st.st_ctime if first else time.time())
+            else:
+                ts = st.st_mtime
+            if ev in ("edited", "exported") and not first:
+                prev = _LAST_LOGGED.get(rel)
+                limit = SAVE_THROTTLE if ev == "edited" else EXPORT_MERGE
+                if prev is not None and ts - prev < limit:
+                    continue
+                _LAST_LOGGED[rel] = ts
+            e = {"ts": int(ts), "ev": ev, "shoot": shoot, "key": k, "file": rel}
+            if first:
+                e["found"] = True
+            events.append(e)
+        if events:
+            events.sort(key=lambda e: e["ts"])
+            with open(HISTORY, "a", encoding="utf-8") as f:
+                for e in events:
+                    f.write(json.dumps(e, ensure_ascii=False) + "\n")
+        if new != snap:
+            data = json.dumps(new, ensure_ascii=False).encode("utf-8")
+            try:
+                atomic_write(SNAPSHOT, data)
+            except OSError:
+                with open(SNAPSHOT, "wb") as f:
+                    f.write(data)
+
+
+_HIST_CACHE = [None, []]
+
+
+def load_history():
+    try:
+        m = os.stat(HISTORY).st_mtime_ns
+    except OSError:
+        return []
+    if _HIST_CACHE[0] != m:
+        out = []
+        with open(HISTORY, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    pass
+        _HIST_CACHE[0], _HIST_CACHE[1] = m, out
+    return _HIST_CACHE[1]
+
+
+def history_counts(shoot):
+    """{key: {"edits": sessions, "saves": n, "exports": n}} for one shoot."""
+    want = nfc(shoot)
+    per = {}
+    for e in load_history():
+        if nfc(e.get("shoot")) != want:
+            continue
+        per.setdefault(e["key"], []).append(e)
+    out = {}
+    for k, evs in per.items():
+        sessions, saves, exports, last, last_exp = 0, 0, 0, None, {}
+        for e in sorted(evs, key=lambda x: x["ts"]):
+            if e["ev"] == "edited":
+                saves += 1
+                if last is None or e["ts"] - last > SESSION_GAP:
+                    sessions += 1
+                last = e["ts"]
+            elif e["ev"] == "exported":
+                if e["ts"] - last_exp.get(e["file"], -10 ** 12) > EXPORT_MERGE:
+                    exports += 1
+                last_exp[e["file"]] = e["ts"]
+        out[k] = {"edits": sessions, "saves": saves, "exports": exports}
+    return out
+
+
+def photo_history(shoot, stem):
+    shoot = resolve_shoot(shoot)
+    d = os.path.join(IMPORT, shoot)
+    imgs = list_images(d)
+    files = imgs.get(stem) or next((v for kk, v in imgs.items() if nfc(kk) == nfc(stem)), None)
+    if not files:
+        vp = video_path(shoot, stem)
+        if not vp:
+            raise KeyError("Unknown photo")
+        files = [os.path.relpath(vp, d)]
+    k = key_of(stem)
+    items = []
+    try:
+        st = os.stat(os.path.join(d, files[0]))
+        items.append({"ev": "shot", "t": iso(st.st_mtime), "ts": int(st.st_mtime), "file": os.path.join("01_Import", shoot, files[0])})
+        bt = getattr(st, "st_birthtime", None)
+        if bt and bt - st.st_mtime > 60:
+            items.append({"ev": "imported", "t": iso(bt), "ts": int(bt)})
+    except OSError:
+        pass
+    want = nfc(shoot)
+    sess, n, last_exp = None, 0, {}
+    for e in sorted((e for e in load_history() if e["key"] == k and nfc(e.get("shoot")) == want),
+                    key=lambda x: x["ts"]):
+        if e["ev"] == "edited":
+            if sess and e["ts"] - sess["last"] <= SESSION_GAP:
+                sess["saves"] += 1
+                sess["last"] = e["ts"]
+                sess["end"] = iso(e["ts"])
+                continue
+            n += 1
+            sess = {"ev": "edited", "n": n, "t": iso(e["ts"]), "ts": e["ts"], "last": e["ts"],
+                    "saves": 1, "file": e["file"], "found": e.get("found", False)}
+            items.append(sess)
+        elif e["ev"] == "exported":
+            merged = e["ts"] - last_exp.get(e["file"], -10 ** 12) <= EXPORT_MERGE
+            last_exp[e["file"]] = e["ts"]
+            if not merged:
+                items.append(dict(e, t=iso(e["ts"])))
+        else:
+            items.append(dict(e, t=iso(e["ts"])))
+    items.sort(key=lambda x: x["ts"])
+    return {"stem": stem, "key": k, "items": items}
+
+
+def shoot_sets(ctx, s, ss):
+    work, ed = set(), set()
+    for d in ctx["raw_map"][s]:
+        work |= ctx["raw_dirs"][d][0]
+    for d in ctx["ed_map"][s]:
+        ed |= ctx["ed_dirs"][d][0]
+    imgs = ctx["imports"][s]
+    pending = {p for p in ss["picks"] if p in imgs and key_of(p) not in work}
+    return work, ed, pending
+
+
+def summary(ctx, s, st):
+    ss = shoot_state(st, s)
+    work, ed, pending = shoot_sets(ctx, s, ss)
+    exported = work & ctx["exported"]
+    edited = (work & ed) | exported
+    to_edit = work - edited
+    to_export = (work & ed) - exported
+    if ss["done"]:
+        status = "done"
+    elif pending:
+        status = "picking"
+    elif not work:
+        status = "cull"
+    elif to_edit:
+        status = "editing"
+    elif to_export:
+        status = "exporting"
+    else:
+        status = "done"
+    d = date_of(s)
+    return {
+        "name": s,
+        "date": ("20%s-%s-%s" % (d[:2], d[2:4], d[4:])) if d else "",
+        "total": len(ctx["imports"][s]),
+        "videos": len(ctx["videos"][s]),
+        "videos_picked": len(set(ss["picks"]) & set(ctx["videos"][s])),
+        "pending": len(pending),
+        "in_working": len(work),
+        "picked": len(work) + len(pending),
+        "edited": len(edited),
+        "exported": len(exported),
+        "to_edit": len(to_edit),
+        "to_export": len(to_export),
+        "rejected": len(ss["rejects"]),
+        "crop_notes": len(ss["boxes"]),
+        "status": status,
+        "manual_done": ss["done"],
+        "working_dirs": ctx["raw_map"][s],
+        "edited_dirs": ctx["ed_map"][s],
+    }
+
+
+def shoot_detail(name):
+    name = resolve_shoot(name)
+    ctx = scan()
+    st = load_state()
+    ss = shoot_state(st, name)
+    work, ed, _ = shoot_sets(ctx, name, ss)
+    picks, rejects = set(ss["picks"]), set(ss["rejects"])
+    boxes = ss["boxes"]
+    counts = history_counts(name)
+    photos = []
+    for stem in sorted(ctx["imports"][name]):
+        k = key_of(stem)
+        files = ctx["imports"][name][stem]
+        photos.append({
+            "stem": stem,
+            "exts": [os.path.splitext(f)[1].lstrip(".").upper() for f in files],
+            "in_working": k in work,
+            "picked": stem in picks or k in work,
+            "rejected": stem in rejects and k not in work,
+            "edited": k in ed,
+            "exported": k in work and k in ctx["exported"],
+            "boxes": boxes.get(stem, []),
+            "edits": counts.get(k, {}).get("edits", 0),
+            "saves": counts.get(k, {}).get("saves", 0),
+            "exports": counts.get(k, {}).get("exports", 0),
+        })
+    d = os.path.join(IMPORT, name)
+    for stem, rel in sorted(ctx["videos"][name].items()):
+        src = os.path.join(d, rel)
+        k = key_of(stem)
+        photos.append({
+            "stem": stem,
+            "video": True,
+            "file": rel,
+            "exts": [os.path.splitext(rel)[1].lstrip(".").upper()],
+            "in_working": False,
+            "picked": stem in picks,
+            "rejected": stem in rejects,
+            "edited": False,
+            "exported": k in ctx["exported"],
+            "boxes": [],
+            "edits": 0, "saves": 0, "exports": 0,
+            "meta": video_meta(src),
+            "has_poster": os.path.exists(cache_path(src, "vposter")),
+            "has_strip": os.path.exists(cache_path(src, "vstrip")),
+            "vsum": video_summary(src),
+        })
+    out = summary(ctx, name, st)
+    out["photos"] = photos
+    out["target"] = copy_target(ctx, name)
+    return out
+
+
+def copy_target(ctx, s):
+    if ctx["raw_map"][s]:
+        best = max(ctx["raw_map"][s], key=lambda d: len(ctx["raw_dirs"][d][0]))
+        return os.path.join(RAW, best)
+    return os.path.join(RAW, re.sub(r"^20(\d{6})", r"\1", s))
+
+
+# ---------------------------------------------------------------- previews
+def raw_preview(path):
+    """Largest embedded JPEG in a TIFF-based RAW (ARW/DNG/NEF...) + orientation."""
+    orient = 1
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return None, orient
+    with f:
+        head = f.read(8)
+        if head[:2] == b"II":
+            bo = "<"
+        elif head[:2] == b"MM":
+            bo = ">"
+        else:
+            return None, orient
+
+        def rd(off, n):
+            f.seek(off)
+            return f.read(n)
+
+        best = (0, 0)
+        seen = set()
+        todo = [(struct.unpack(bo + "I", head[4:8])[0], True)]
+        while todo and len(seen) < 32:
+            off, first = todo.pop(0)
+            if not off or off in seen:
+                continue
+            seen.add(off)
+            raw = rd(off, 2)
+            if len(raw) < 2:
+                continue
+            n = struct.unpack(bo + "H", raw)[0]
+            if n == 0 or n > 1000:
+                continue
+            ents = rd(off + 2, n * 12 + 4)
+            if len(ents) < n * 12:
+                continue
+            jo = jl = None
+            for i in range(n):
+                e = ents[i * 12:i * 12 + 12]
+                tag, typ, cnt, val = struct.unpack(bo + "HHII", e)
+                if tag == 0x0112 and first:
+                    orient = struct.unpack(bo + "H", e[8:10])[0]
+                elif tag == 0x0201:
+                    jo = val
+                elif tag == 0x0202:
+                    jl = val
+                elif tag == 0x014A:
+                    if cnt == 1:
+                        todo.append((val, False))
+                    elif 1 < cnt < 16:
+                        todo.extend((v, False) for v in struct.unpack(bo + "%dI" % cnt, rd(val, 4 * cnt)))
+            if len(ents) >= n * 12 + 4:
+                todo.append((struct.unpack(bo + "I", ents[n * 12:n * 12 + 4])[0], False))
+            if jo and jl and jl > best[1]:
+                best = (jo, jl)
+        if not best[1]:
+            return None, orient
+        data = rd(best[0], best[1])
+        if data[:2] != b"\xff\xd8":
+            return None, orient
+        return data, orient
+
+
+def with_orientation(jpeg, o):
+    if o in (0, 1) or o > 8:
+        return jpeg
+    tiff = (b"II*\x00" + struct.pack("<I", 8) + struct.pack("<H", 1)
+            + struct.pack("<HHIHH", 0x0112, 3, 1, o, 0) + struct.pack("<I", 0))
+    app1 = b"Exif\x00\x00" + tiff
+    return jpeg[:2] + b"\xff\xe1" + struct.pack(">H", len(app1) + 2) + app1 + jpeg[2:]
+
+
+def cache_path(src, tag):
+    try:
+        stt = os.stat(src)
+        sig = "%s|%s|%s|%s" % (src, stt.st_mtime, stt.st_size, tag)
+    except OSError:
+        sig = src + tag
+    h = hashlib.sha1(sig.encode("utf-8", "surrogateescape")).hexdigest()
+    d = os.path.join(CACHE, h[:2])
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, h + ".jpg")
+
+
+def atomic_write(path, data):
+    tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def sips(src, dst, args):
+    tmp = "%s.%d.tmp.jpg" % (dst, threading.get_ident())
+    try:
+        subprocess.run(["sips", "-s", "format", "jpeg"] + args + [src, "--out", tmp],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=True)
+        os.replace(tmp, dst)
+        return dst
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return None
+
+
+ROTATE = {3: "180", 6: "90", 8: "270"}
+
+
+def image_for(shoot, stem, size):
+    """Return (path or None, bytes or None) for a photo at thumb/preview/full size."""
+    d = os.path.join(IMPORT, shoot)
+    imgs = list_images(d)
+    files = imgs.get(stem)
+    if not files:
+        want = nfc(stem)
+        files = next((v for k, v in imgs.items() if nfc(k) == want), None)
+    if not files:
+        return None, None
+    raw = next((f for f in files if os.path.splitext(f)[1].lower() in RAW_EXT), None)
+    jpg = next((f for f in files if os.path.splitext(f)[1].lower() in (".jpg", ".jpeg")), None)
+    src = os.path.join(d, jpg or files[0])
+
+    if size == "full":
+        if jpg:
+            return os.path.join(d, jpg), None
+        if raw and HAVE_SIPS:
+            rp = os.path.join(d, raw)
+            cp = cache_path(rp, "full")
+            if os.path.exists(cp) or sips(rp, cp, ["-s", "formatOptions", "92"]):
+                return cp, None
+        size = "preview"
+
+    if raw:
+        rp = os.path.join(d, raw)
+        emb = cache_path(rp, "emb")
+        orient = 1
+        if not os.path.exists(emb):
+            data, orient = raw_preview(rp)
+            if data:
+                atomic_write(emb, data)
+                atomic_write(emb + ".o", str(orient).encode())
+        if os.path.exists(emb):
+            try:
+                with open(emb + ".o") as f:
+                    orient = int(f.read().strip() or 1)
+            except (OSError, ValueError):
+                orient = 1
+            if size == "thumb" and HAVE_SIPS:
+                tp = cache_path(rp, "thumb")
+                args = ["-s", "formatOptions", "80", "-Z", "360"]
+                if orient in ROTATE:
+                    args += ["-r", ROTATE[orient]]
+                if os.path.exists(tp) or sips(emb, tp, args):
+                    return tp, None
+            with open(emb, "rb") as f:
+                return None, with_orientation(f.read(), orient)
+        if not jpg and HAVE_SIPS:
+            src = rp
+
+    if HAVE_SIPS:
+        px, tag = ("360", "thumb") if size == "thumb" else ("2400", "preview")
+        cp = cache_path(src, tag)
+        if os.path.exists(cp) or sips(src, cp, ["-s", "formatOptions", "85", "-Z", px]):
+            return cp, None
+    return src, None
+
+
+# ---------------------------------------------------------------- videos
+# Metadata is read from the MP4/MOV header in pure Python (no ffmpeg needed).
+# The first frame + an 8-frame contact strip are rendered by the browser itself
+# (<video> + <canvas>) and sent back once to be cached in ~/Library/Caches/PhotoFlow.
+_VMETA = {}
+
+
+def _boxes(buf, off, end):
+    while off + 8 <= end:
+        size, typ = struct.unpack(">I4s", buf[off:off + 8])
+        hdr = 8
+        if size == 1:
+            size = struct.unpack(">Q", buf[off + 8:off + 16])[0]
+            hdr = 16
+        elif size == 0:
+            size = end - off
+        if size < hdr:
+            return
+        yield typ, off + hdr, min(off + size, end)
+        off += size
+
+
+def _trak(buf, a, b):
+    r = {}
+    for typ, x, y in _boxes(buf, a, b):
+        if typ == b"tkhd":
+            v = buf[x]
+            m = x + 4 + (32 if v == 1 else 20) + 16
+            mat = struct.unpack(">9i", buf[m:m + 36])
+            w, h = struct.unpack(">II", buf[m + 36:m + 44])
+            r["w"], r["h"] = w >> 16, h >> 16
+            if mat[0] == 0 and mat[1] == 65536:
+                r["rot"] = 90
+            elif mat[0] == 0 and mat[1] == -65536:
+                r["rot"] = 270
+            elif mat[0] == -65536:
+                r["rot"] = 180
+        elif typ == b"mdia":
+            for t2, x2, y2 in _boxes(buf, x, y):
+                if t2 == b"hdlr":
+                    r["handler"] = buf[x2 + 8:x2 + 12]
+                elif t2 == b"mdhd":
+                    v = buf[x2]
+                    o = x2 + 4 + (16 if v == 1 else 8)
+                    r["ts"] = struct.unpack(">I", buf[o:o + 4])[0]
+                elif t2 == b"minf":
+                    for t3, x3, y3 in _boxes(buf, x2, y2):
+                        if t3 != b"stbl":
+                            continue
+                        for t4, x4, y4 in _boxes(buf, x3, y3):
+                            if t4 == b"stts":
+                                n = struct.unpack(">I", buf[x4 + 4:x4 + 8])[0]
+                                cnt = dl = 0
+                                for i in range(min(n, 100000)):
+                                    c, d_ = struct.unpack(">II", buf[x4 + 8 + i * 8:x4 + 16 + i * 8])
+                                    cnt += c
+                                    dl += c * d_
+                                r["frames"], r["ticks"] = cnt, dl
+    return r
+
+
+def _parse_mp4(path, fsize):
+    moov = None
+    with open(path, "rb") as f:
+        off = 0
+        while off + 8 <= fsize:
+            f.seek(off)
+            h = f.read(16)
+            if len(h) < 8:
+                break
+            size, typ = struct.unpack(">I4s", h[:8])
+            hdr = 8
+            if size == 1:
+                size = struct.unpack(">Q", h[8:16])[0]
+                hdr = 16
+            elif size == 0:
+                size = fsize - off
+            if size < hdr:
+                break
+            if typ == b"moov":
+                if size > 64 << 20:
+                    return {}
+                f.seek(off + hdr)
+                moov = f.read(size - hdr)
+                break
+            off += size
+    if not moov:
+        return {}
+    out = {"audio": False}
+    for typ, a, b in _boxes(moov, 0, len(moov)):
+        if typ == b"mvhd":
+            v = moov[a]
+            if v == 1:
+                ts, dur = struct.unpack(">IQ", moov[a + 20:a + 32])
+            else:
+                ts, dur = struct.unpack(">II", moov[a + 12:a + 20])
+            if ts:
+                out["dur"] = round(dur / ts, 2)
+        elif typ == b"trak":
+            tr = _trak(moov, a, b)
+            if tr.get("handler") == b"vide" and "w" not in out:
+                w, h = tr.get("w", 0), tr.get("h", 0)
+                if tr.get("rot") in (90, 270):
+                    w, h = h, w
+                out["w"], out["h"] = w, h
+                if tr.get("ticks") and tr.get("ts"):
+                    out["fps"] = round(tr["ts"] * tr["frames"] / tr["ticks"], 2)
+            elif tr.get("handler") == b"soun":
+                out["audio"] = True
+    return out
+
+
+def video_meta(path):
+    """{dur, w, h, fps, audio, size, time} - cached per file version."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    ck = (path, st.st_mtime, st.st_size)
+    if ck not in _VMETA:
+        meta = {"size": st.st_size, "time": iso(st.st_mtime)}
+        try:
+            meta.update(_parse_mp4(path, st.st_size))
+        except Exception:
+            pass
+        _VMETA[ck] = meta
+    return _VMETA[ck]
+
+
+def video_summary(path):
+    try:
+        with open(cache_path(path, "vsum") + ".json", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def save_video_cache(shoot, stem, kind, data_url, summ):
+    src = video_path(shoot, stem)
+    if not src:
+        raise KeyError("Unknown video")
+    if kind not in ("poster", "strip"):
+        raise ValueError("bad kind")
+    b64 = (data_url or "").split(",", 1)[-1]
+    data = base64.b64decode(b64)
+    if data[:2] != b"\xff\xd8" or len(data) > 8 << 20:
+        raise ValueError("not a JPEG")
+    atomic_write(cache_path(src, "v" + kind), data)
+    if isinstance(summ, dict):
+        clean = {}
+        for k in ("motion", "bright", "cuts", "frames"):
+            v = summ.get(k)
+            if isinstance(v, (int, float)):
+                clean[k] = round(float(v), 2)
+        atomic_write(cache_path(src, "vsum") + ".json", json.dumps(clean).encode("utf-8"))
+
+
+# ---------------------------------------------------------------- actions
+def do_mark(shoot, stems, action):
+    with LOCK:
+        st = load_state()
+        ss = shoot_state(st, shoot)
+        picks, rejects = set(ss["picks"]), set(ss["rejects"])
+        for stem in stems:
+            picks.discard(stem)
+            rejects.discard(stem)
+            if action == "pick":
+                picks.add(stem)
+            elif action == "reject":
+                rejects.add(stem)
+        ss["picks"], ss["rejects"] = sorted(picks), sorted(rejects)
+        save_state(st)
+
+
+def start_copy(shoot):
+    shoot = resolve_shoot(shoot)
+    ctx = scan()
+    st = load_state()
+    ss = shoot_state(st, shoot)
+    _, _, pending = shoot_sets(ctx, shoot, ss)
+    target = copy_target(ctx, shoot)
+    src_dir = os.path.join(IMPORT, shoot)
+    pairs = []
+    for stem in sorted(pending):
+        files = ctx["imports"][shoot][stem]
+        raws = [f for f in files if os.path.splitext(f)[1].lower() in RAW_EXT]
+        for f in (raws or files):
+            pairs.append((os.path.join(src_dir, f), os.path.join(target, f)))
+    jid = str(int(time.time() * 1000))
+    job = {"id": jid, "total": len(pairs), "done": 0, "errors": [], "running": True,
+           "target": target, "target_name": os.path.relpath(target, ROOT)}
+    JOBS[jid] = job
+
+    edited_dir = (os.path.join(EDITED, ctx["ed_map"][shoot][0]) if ctx["ed_map"][shoot]
+                  else os.path.join(EDITED, os.path.basename(target)))
+    job["edited_name"] = os.path.relpath(edited_dir, ROOT)
+
+    def run():
+        try:
+            os.makedirs(target, exist_ok=True)
+            os.makedirs(edited_dir, exist_ok=True)
+            for src, dst in pairs:
+                try:
+                    if not os.path.exists(dst):
+                        tmp = dst + PART
+                        shutil.copy2(src, tmp)
+                        os.replace(tmp, dst)
+                except Exception as e:
+                    job["errors"].append("%s: %s" % (os.path.basename(src), e))
+                job["done"] += 1
+        except Exception as e:
+            job["errors"].append(str(e))
+        job["running"] = False
+
+    threading.Thread(target=run, daemon=True).start()
+    return job
+
+
+# ---------------------------------------------------------------- open in other apps
+KNOWN_APPS = ["Pixelmator Pro", "Adobe Lightroom Classic", "Adobe Lightroom", "Adobe Photoshop",
+              "Affinity Photo", "Capture One", "DxO PhotoLab", "Luminar", "Imaging Edge", "Hypic", "Preview"]
+KNOWN_VIDEO_APPS = ["Final Cut Pro", "DaVinci Resolve", "CapCut", "剪映", "VideoFusion", "iMovie",
+                    "Adobe Premiere Pro", "QuickTime Player", "IINA", "VLC"]
+_APPS = [0, []]
+APP_ROOTS = ["/Applications", os.path.expanduser("~/Applications"), "/System/Applications"]
+if os.environ.get("PHOTOFLOW_APP_ROOTS"):
+    APP_ROOTS = os.environ["PHOTOFLOW_APP_ROOTS"].split(":")
+
+
+def detect_apps():
+    """Photo editors installed on this Mac (+ any app names listed in apps.txt next to this script)."""
+    if time.time() - _APPS[0] < 60:
+        return _APPS[1]
+    paths = []
+    for r in APP_ROOTS:
+        try:
+            names = os.listdir(r)
+        except OSError:
+            continue
+        for n in names:
+            pth = os.path.join(r, n)
+            if n.endswith(".app"):
+                paths.append(pth)
+            elif os.path.isdir(pth):
+                try:
+                    paths += [os.path.join(pth, m) for m in os.listdir(pth) if m.endswith(".app")]
+                except OSError:
+                    pass
+    wanted = [(n, "photo") for n in KNOWN_APPS] + [(n, "video") for n in KNOWN_VIDEO_APPS]
+    try:
+        with open(os.path.join(APP_DIR, "apps.txt"), encoding="utf-8") as f:
+            wanted = [(l.strip(), "any") for l in f if l.strip() and not l.startswith("#")] + wanted
+    except OSError:
+        pass
+    found, seen = [], set()
+    for prefix, kind in wanted:
+        hits = sorted((pth for pth in paths if nfc(os.path.basename(pth)[:-4]).startswith(nfc(prefix))
+                       and pth not in seen), reverse=True)
+        if hits:
+            seen.add(hits[0])
+            found.append({"name": os.path.basename(hits[0])[:-4], "path": hits[0], "kind": kind})
+    _APPS[0], _APPS[1] = time.time(), found
+    return found
+
+
+def photo_files(shoot, stem):
+    """Where this photo lives at each stage: import original, working copy, newest edited file."""
+    ctx = scan()
+    k = key_of(stem)
+    imgs = ctx["imports"][shoot]
+    files = imgs.get(stem) or next((v for kk, v in imgs.items() if nfc(kk) == nfc(stem)), [])
+    out = {"import": os.path.join(IMPORT, shoot, files[0]) if files else None, "working": None, "edited": None}
+    cands = []
+    for d in ctx["raw_map"][shoot]:
+        full = os.path.join(RAW, d)
+        for n in os.listdir(full):
+            if key_of(n) == k and not n.startswith(".") and not n.endswith(PART):
+                cands.append(os.path.join(full, n))
+    if cands:
+        cands.sort(key=lambda x: (os.path.splitext(x)[1].lower() not in RAW_EXT, x))
+        out["working"] = cands[0]
+    ed = []
+    for d in ctx["ed_map"][shoot]:
+        full = os.path.join(EDITED, d)
+        for n in os.listdir(full):
+            if key_of(n) == k and not n.startswith("."):
+                pth = os.path.join(full, n)
+                ed.append((os.path.getmtime(pth), pth))
+    if ed:
+        out["edited"] = max(ed)[1]
+    return out
+
+
+def open_photo(shoot, stem, app, which):
+    shoot = resolve_shoot(shoot)
+    vp = video_path(shoot, stem) if stem not in list_images(os.path.join(IMPORT, shoot)) else None
+    f = {"import": vp, "working": None, "edited": None} if vp else photo_files(shoot, stem)
+    if which == "edited":
+        path = f["edited"]
+    elif which == "import":
+        path = f["import"]
+    else:
+        path = f["working"] or f["import"]
+    if not path:
+        raise KeyError("File not found")
+    if app == "finder":
+        cmd = ["open", "-R", path]
+    elif app == "default":
+        cmd = ["open", path]
+    else:
+        if app not in [a["path"] for a in detect_apps()]:
+            raise KeyError("App not found")
+        cmd = ["open", "-a", app, path]
+    if sys.platform == "darwin":
+        subprocess.Popen(cmd)
+    return {"ok": True, "path": os.path.relpath(path, ROOT)}
+
+
+def reveal(shoot, which):
+    shoot = resolve_shoot(shoot)
+    ctx = scan()
+    if which == "import":
+        path = os.path.join(IMPORT, shoot)
+    elif which == "working" and ctx["raw_map"][shoot]:
+        path = copy_target(ctx, shoot)
+    elif which == "edited" and ctx["ed_map"][shoot]:
+        path = os.path.join(EDITED, ctx["ed_map"][shoot][0])
+    else:
+        raise KeyError("Folder not found yet")
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", path])
+    return {"path": path}
+
+
+
+# ---------------------------------------------------------------- card import
+# Watches /Volumes; when a camera card is mounted, copies new photos/videos into
+# 01_Import/YYYYMMDD Name/. Already-imported files are tracked in
+# 01_Import/.import_log.tsv (name + size), so re-inserting a card copies nothing twice.
+# Nothing on the card is ever deleted.
+VOLUMES = os.environ.get("PHOTOFLOW_VOLUMES", "/Volumes")
+LEDGER = os.path.join(IMPORT, ".import_log.tsv")
+IMPORT_LOG = os.path.expanduser("~/Library/Logs/photo-import.log")
+CARD_EXT = {".arw", ".jpg", ".jpeg", ".hif", ".heif", ".heic", ".dng", ".raf", ".cr3", ".nef",
+            ".mp4", ".mov", ".mts"}
+CARD_ROOTS = ["DCIM", "PRIVATE/M4ROOT/CLIP", "PRIVATE/AVCHD/BDMV/STREAM"]
+CARD_LOCK = threading.Lock()
+CARD = {"running": False, "source": None, "total": 0, "done": 0, "message": "", "time": None, "errors": []}
+
+
+def ilog(msg):
+    line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    print(line, flush=True)
+    try:
+        with open(IMPORT_LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def osa(script, *args):
+    try:
+        r = subprocess.run(["osascript", "-e", script, *args], capture_output=True, text=True, timeout=900)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def is_card(v):
+    return any(os.path.isdir(os.path.join(v, r)) for r in CARD_ROOTS)
+
+
+def find_cards():
+    try:
+        vols = [os.path.join(VOLUMES, n) for n in sorted(os.listdir(VOLUMES))]
+    except OSError:
+        return []
+    return [v for v in vols if not os.path.islink(v) and os.path.isdir(v) and is_card(v)]
+
+
+def load_ledger():
+    if not os.path.exists(LEDGER):  # first run: register what's already in 01_Import
+        rows = []
+        for dp, dns, fns in os.walk(IMPORT):
+            dns[:] = [d for d in dns if not d.startswith(".")]
+            for n in fns:
+                if not n.startswith("."):
+                    try:
+                        rows.append("%s\t%d\n" % (n, os.path.getsize(os.path.join(dp, n))))
+                    except OSError:
+                        pass
+        with open(LEDGER, "w", encoding="utf-8") as f:
+            f.writelines(rows)
+    seen = set()
+    with open(LEDGER, encoding="utf-8") as f:
+        for line in f:
+            p = line.rstrip("\n").split("\t")
+            if len(p) >= 2:
+                seen.add((nfc(p[0]), p[1]))
+    return seen
+
+
+def card_new_files(src, seen):
+    roots = [os.path.join(src, r) for r in CARD_ROOTS] if is_card(src) else [src]
+    by_date = {}
+    for r in roots:
+        for dp, dns, fns in os.walk(r):
+            dns[:] = [d for d in dns if d != "THMBNL" and not d.startswith(".")]
+            for n in fns:
+                if n.startswith("._") or os.path.splitext(n)[1].lower() not in CARD_EXT:
+                    continue
+                f = os.path.join(dp, n)
+                try:
+                    st = os.stat(f)
+                except OSError:
+                    continue
+                if (nfc(n), str(st.st_size)) in seen:
+                    continue
+                d = time.strftime("%Y%m%d", time.localtime(st.st_mtime))
+                by_date.setdefault(d, []).append((f, st.st_size))
+    return by_date
+
+
+ASK_NAME = """on run argv
+set {d, n, def} to argv
+set r to display dialog "发现 " & d & " 拍摄的 " & n & " 个新文件。
+文件夹名称（会保存为「" & d & " 名称」，留空则只用日期）：" default answer def with title "导入照片" buttons {"跳过这天", "导入"} default button "导入" giving up after 600
+if gave up of r then return def
+if button returned of r is "跳过这天" then return "__SKIP__"
+return text returned of r
+end run"""
+
+
+def existing_label(d):
+    for n in sorted(os.listdir(IMPORT)):
+        n2 = nfc(n)
+        if os.path.isdir(os.path.join(IMPORT, n)) and (n2 == d or n2.startswith(d + " ") or n2.startswith(d + "　")):
+            return n2[len(d):].lstrip(" 　")
+    return ""
+
+
+def import_cards(sources=None, interactive=True):
+    """Import new files from the given sources (default: all mounted cards)."""
+    if not CARD_LOCK.acquire(blocking=False):
+        return False
+    try:
+        sources = sources or find_cards()
+        if not sources:
+            CARD.update(message="No camera card found", time=time.time())
+            return True
+        seen = load_ledger()
+        by_date = {}
+        for src in sources:
+            for d, items in card_new_files(src, seen).items():
+                by_date.setdefault(d, []).extend(items)
+        total = sum(len(v) for v in by_date.values())
+        if not total:
+            CARD.update(message="Nothing new on %s" % ", ".join(map(os.path.basename, sources)), time=time.time())
+            return True
+        mb = sum(s for v in by_date.values() for _, s in v) // 1048576
+        ilog("来源: %s — 新文件 %d 个, %d MB, 日期: %s" % (", ".join(sources), total, mb, " ".join(sorted(by_date))))
+        CARD.update(running=True, source=", ".join(map(os.path.basename, sources)), total=total, done=0,
+                    errors=[], message="Importing…", time=time.time())
+        copied, made = 0, []
+        for d in sorted(by_date):
+            items = by_date[d]
+            default = existing_label(d)
+            label = osa(ASK_NAME, d, str(len(items)), default) if interactive else default
+            if label is None:
+                label = default
+            if label == "__SKIP__":
+                ilog("跳过 %s" % d)
+                CARD["done"] += len(items)
+                continue
+            label = label.replace("/", "-").replace(":", "-").strip()
+            folder = os.path.join(IMPORT, d + (" " + label if label else ""))
+            os.makedirs(folder, exist_ok=True)
+            for f, size in items:
+                n = os.path.basename(f)
+                out = os.path.join(folder, n)
+                if os.path.exists(out):  # same name, different file (counter wrapped)
+                    b, e = os.path.splitext(n)
+                    out = os.path.join(folder, "%s_%s%s%s" % (b, d, time.strftime("%H%M%S"), e))
+                tmp = out + PART
+                try:
+                    shutil.copy2(f, tmp)
+                    if os.path.getsize(tmp) != size:
+                        raise IOError("size mismatch")
+                    os.replace(tmp, out)
+                    with open(LEDGER, "a", encoding="utf-8") as lf:
+                        lf.write("%s\t%d\t%s\t%s\n" % (n, size, d, os.path.basename(folder)))
+                    copied += 1
+                except Exception as e:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                    ilog("复制失败: %s (%s)" % (f, e))
+                    CARD["errors"].append(n)
+                CARD["done"] += 1
+            made.append(folder)
+            ilog("→ %s: %d 个文件" % (os.path.basename(folder), len(items)))
+        failed = len(CARD["errors"])
+        msg = "已导入 %d 个文件到 %d 个文件夹" % (copied, len(made))
+        if failed:
+            msg += "，%d 个失败（见 ~/Library/Logs/photo-import.log）" % failed
+        CARD.update(running=False, message=msg, time=time.time())
+        if not made:
+            return True
+        ilog(msg)
+        osa('on run argv\ndisplay notification (item 1 of argv) with title "照片导入完成"\nend run', msg)
+        if interactive:
+            subprocess.run(["open", *made])
+        cards = [s for s in sources if s.startswith(VOLUMES + "/")]
+        if interactive and cards and not failed:
+            ans = osa('on run argv\nbutton returned of (display dialog (item 1 of argv) & "。\n要推出 SD 卡吗？" '
+                      'with title "导入照片" buttons {"先不", "推出"} default button "推出" giving up after 120)\nend run', msg)
+            if ans == "推出":
+                for c in cards:
+                    if subprocess.run(["diskutil", "eject", c], capture_output=True).returncode == 0:
+                        ilog("已推出 %s" % c)
+        return True
+    except Exception as e:
+        ilog("导入出错: %s" % e)
+        CARD.update(running=False, message="Import error: %s" % e, time=time.time())
+        return True
+    finally:
+        CARD["running"] = False
+        CARD_LOCK.release()
+
+
+def watch_cards():
+    handled = set()
+    while True:
+        try:
+            cards = find_cards()
+            handled &= set(cards)          # forget cards that were ejected
+            new = [c for c in cards if c not in handled]
+            if new:
+                time.sleep(3)              # let the card finish mounting
+                if import_cards(new):
+                    handled |= set(new)
+        except Exception as e:
+            ilog("watcher error: %s" % e)
+        time.sleep(3)
+
+
+# ---------------------------------------------------------------- projects (e.g. 湘南101)
+# A project collects photos from many shoots. A photo belongs to it when
+#   * it has GPS and the GPS is inside the project's area (GPS always wins), or
+#   * it has no GPS and its shoot matches a keyword / was added by hand (and wasn't removed by hand).
+# AI suggestions use the `claude` CLI (Claude Code) on small previews.
+PROJECTS = os.path.join(APP_DIR, "projects.json")
+PROJ_LOCK = threading.Lock()
+CLAUDE_BIN = os.environ.get("PHOTOFLOW_CLAUDE") or next(
+    (p for p in [os.path.expanduser("~/.local/bin/claude"), "/opt/homebrew/bin/claude", "/usr/local/bin/claude",
+                 shutil.which("claude") or ""] if p and os.path.exists(p)), "claude")
+SCORE_BATCH = 24      # thumbnails per AI scoring call (one contact sheet)
+SCORE_MAX_RUN = 240   # photos analysed by "Analyze more photos"
+SCORE_AUTO = 48       # new photos analysed automatically before suggesting (newest/picked first)
+FINAL_POOL = 18       # photos (random sample of good ones) shown to the AI when composing posts
+FINAL_PX = 1024       # long side of the images used for composing
+SCORE_MODEL = os.environ.get("PHOTOFLOW_SCORE_MODEL", "sonnet")
+COMPOSE_MODEL = os.environ.get("PHOTOFLOW_COMPOSE_MODEL", "opus")
+SHEET_JS = os.path.join(APP_DIR, "contactsheet.js")
+AI_SYSTEM = ("You are a photo editor working inside a photo app. Use only the Read tool to look at the image files "
+             "in the current directory. Read all the files you need in a single turn (parallel tool calls), then "
+             "answer with the JSON requested and nothing else.")
+EDIT_PROMPT_PIXELMATOR = """修图软件：Pixelmator Pro（英文界面）。修图建议用中文写，但工具、面板和滑杆名称一律用 Pixelmator Pro 英文版的原名，并给出具体数值（按 Pixelmator 滑杆刻度，多数是 -100 到 +100），按操作顺序写。
+常用名称：
+- Crop（小红书用 3:4 竖图）、Straighten
+- Adjust Colors：White Balance（Temperature、Tint）、Hue & Saturation（Saturation、Vibrance）、Light（Exposure、Highlights、Shadows、Brightness、Contrast、Black Point）、Texture、Clarity、Fade、Curves、Levels、Selective Color、Color Balance、Vignette、Sharpen、Grain
+- ML Enhance、ML Denoise、ML Super Resolution、Auto White Balance
+- 局部调整：Select Subject / Quick Selection / Color Selection → 新建 Color Adjustments 图层并加 Mask
+- Repair（去掉杂物、路人）
+Pixelmator 没有 Dehaze：用 Clarity + Contrast + Black Point 代替。
+示例：「Crop 3:4 → Highlights −20、Shadows +15 → Select Subject 后对人物 Exposure +10 → Vignette 15」"""
+
+DEFAULT_PROJECTS = {
+    "湘南101": {
+        "keywords": ["湘南", "鵠沼", "江ノ島", "江の島", "江之岛", "江之島", "鎌倉", "茅ヶ崎", "茅ケ崎", "辻堂", "藤沢",
+                     "片瀬", "腰越", "七里ヶ浜", "七里ガ浜", "稲村", "由比ヶ浜", "材木座", "逗子", "葉山", "大磯", "海の辺り"],
+        # lat_min, lat_max, lon_min, lon_max : 大磯 → 葉山, coast + Kamakura hills
+        "area": [35.22, 35.37, 139.28, 139.63],
+        "brief": "湘南101：用照片记录湘南一带（鵠沼、江之岛、镰仓、茅崎……）的海、光、人和日常。每次在小红书发 2–3 张组图。",
+        "include": [], "exclude": [], "posted": [], "skipped": [], "scores": {}, "suggestions": [], "runs": [],
+        "group_prompt": "", "set_min": 3, "set_max": 5, "edit_prompt": EDIT_PROMPT_PIXELMATOR, "context": "",
+    }
+}
+
+
+def load_projects():
+    try:
+        with open(PROJECTS, encoding="utf-8") as f:
+            pr = json.load(f)
+    except (OSError, ValueError):
+        pr = {}
+    if not pr:
+        pr = json.loads(json.dumps(DEFAULT_PROJECTS))
+    for p in pr.values():
+        for k, v in DEFAULT_PROJECTS["湘南101"].items():
+            if k not in p:
+                p[k] = {"keywords": [], "area": None, "brief": ""}.get(k, json.loads(json.dumps(v)))
+        for x in p.get("suggestions", []):
+            if x["id"] in set(p.get("skipped") or []) and not x.get("trashed"):
+                x["trashed"] = time.time()
+            x.setdefault("source", "roll" if x["id"].startswith("r") else "ai")
+        p["skipped"] = []
+        if p.get("edit_prompt") is None:
+            p["edit_prompt"] = EDIT_PROMPT_PIXELMATOR
+    return pr
+
+
+def save_projects(pr):
+    atomic_write(PROJECTS, json.dumps(pr, ensure_ascii=False, indent=1).encode("utf-8"))
+
+
+def get_project(pr, name):
+    name = nfc(name)
+    for k in pr:
+        if nfc(k) == name:
+            return k, pr[k]
+    raise KeyError("Unknown project: %s" % name)
+
+
+# ---- GPS from EXIF (ARW / DNG / TIFF-based RAW and JPEG), pure Python
+_GPS = {}
+
+
+def _tiff_gps(b, base):
+    e = "<" if b[base:base + 2] == b"II" else ">"
+    u16 = lambda o: struct.unpack(e + "H", b[base + o:base + o + 2])[0]
+    u32 = lambda o: struct.unpack(e + "I", b[base + o:base + o + 4])[0]
+
+    def find(ifd, tag):
+        n = u16(ifd)
+        for i in range(n):
+            p = ifd + 2 + i * 12
+            if u16(p) == tag:
+                return u32(p + 8)
+        return None
+
+    ifd0 = u32(4)
+    g = find(ifd0, 0x8825)
+    if not g:
+        return None
+    n, vals = u16(g), {}
+    for i in range(n):
+        p = g + 2 + i * 12
+        tag, typ, cnt = u16(p), u16(p + 2), u32(p + 4)
+        if typ == 5 and cnt <= 3:
+            off = u32(p + 8)
+            vals[tag] = [u32(off + 8 * k) / (u32(off + 8 * k + 4) or 1) for k in range(cnt)]
+        elif typ == 2:
+            vals[tag] = b[base + p + 8:base + p + 8 + min(cnt, 4)].rstrip(b"\0")
+    if 2 not in vals or 4 not in vals:
+        return None
+    dms = lambda v: v[0] + v[1] / 60 + v[2] / 3600
+    lat, lon = dms(vals[2]), dms(vals[4])
+    if vals.get(1) == b"S":
+        lat = -lat
+    if vals.get(3) == b"W":
+        lon = -lon
+    if abs(lat) < 1e-6 and abs(lon) < 1e-6:
+        return None
+    return round(lat, 6), round(lon, 6)
+
+
+def exif_gps(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    ck = (path, st.st_mtime, st.st_size)
+    if ck in _GPS:
+        return _GPS[ck]
+    r = None
+    try:
+        with open(path, "rb") as f:
+            b = f.read(512 * 1024)
+        if b[:2] == b"\xff\xd8":
+            i = b.find(b"Exif\0\0")
+            if 0 < i < 65536:
+                r = _tiff_gps(b, i + 6)
+        elif b[:2] in (b"II", b"MM"):
+            r = _tiff_gps(b, 0)
+    except Exception:
+        r = None
+    _GPS[ck] = r
+    return r
+
+
+def photo_gps(shoot, files):
+    d = os.path.join(IMPORT, shoot)
+    for f in sorted(files, key=lambda x: os.path.splitext(x)[1].lower() not in (".jpg", ".jpeg")):
+        if os.path.splitext(f)[1].lower() in (".jpg", ".jpeg", ".arw", ".dng", ".nef", ".cr2", ".tif", ".tiff"):
+            g = exif_gps(os.path.join(d, f))
+            if g:
+                return g
+    return None
+
+
+def in_area(g, area):
+    return bool(area) and area[0] <= g[0] <= area[1] and area[2] <= g[1] <= area[3]
+
+
+def shoot_match(proj, shoot):
+    n = nfc(shoot)
+    if n in map(nfc, proj["exclude"]):
+        return "excluded"
+    if n in map(nfc, proj["include"]):
+        return "manual"
+    if any(nfc(k) and nfc(k) in n for k in proj["keywords"]):
+        return "keyword"
+    return None
+
+
+def project_photos(proj):
+    """All photos of the project: list of dicts (shoot, stem, picked, rejected, gps, why)."""
+    ctx, st = scan(), load_state()
+    posted = {pid for p in proj["posted"] for pid in p["photos"]}
+    out, shoots = [], {}
+    for shoot in ctx["shoots"]:
+        how = shoot_match(proj, shoot)
+        ss = shoot_state(st, shoot)
+        work, _, _ = shoot_sets(ctx, shoot, ss)
+        picks, rejects = set(ss["picks"]), set(ss["rejects"])
+        info = shoots.setdefault(shoot, {"name": shoot, "match": how, "photos": 0, "gps_in": 0, "gps_out": 0, "no_gps": 0})
+        for stem, files in ctx["imports"][shoot].items():
+            if not any(os.path.splitext(f)[1].lower() in IMG_EXT for f in files):
+                continue
+            g = photo_gps(shoot, files)
+            if g:
+                inside = in_area(g, proj.get("area"))
+                info["gps_in" if inside else "gps_out"] += 1
+                if not inside or how == "excluded":
+                    continue
+                why = "gps"
+            else:
+                info["no_gps"] += 1
+                if how not in ("keyword", "manual"):
+                    continue
+                why = how
+            k = key_of(stem)
+            pid = shoot + "|" + stem
+            info["photos"] += 1
+            out.append({"id": pid, "shoot": shoot, "stem": stem, "date": date_of(shoot),
+                        "picked": stem in picks or k in work, "rejected": stem in rejects and k not in work,
+                        "posted": pid in posted, "gps": g, "why": why})
+    return out, shoots
+
+
+def project_summary(name):
+    with PROJ_LOCK:
+        pr = load_projects()
+        name, proj = get_project(pr, name)
+    photos, shoots = project_photos(proj)
+    scores = proj["scores"]
+    pool = [p for p in photos if not p["rejected"] and not p["posted"]]
+    rows = [s for s in shoots.values() if s["match"] or s["gps_in"]]
+    rows.sort(key=lambda s: date_of(s["name"]), reverse=True)
+    others = sorted((s["name"] for s in shoots.values() if not (s["match"] or s["gps_in"])),
+                    key=date_of, reverse=True)
+    skipped = set(proj.get("skipped", []))
+    posted_ids = {pid for p in proj["posted"] for pid in p["photos"]}
+    return {
+        "name": name, "brief": proj["brief"], "keywords": proj["keywords"], "area": proj["area"],
+        "context": proj.get("context", ""), "edit_prompt": proj.get("edit_prompt", ""), "group_prompt": proj.get("group_prompt", ""), "set_min": set_range(proj)[0], "set_max": set_range(proj)[1],
+        "shoots": rows, "other_shoots": others,
+        "counts": {"photos": len(photos), "pool": len(pool), "picked": sum(p["picked"] for p in pool),
+                   "scored": sum(1 for p in pool if p["id"] in scores),
+                   "with_gps": sum(1 for p in photos if p["gps"]), "posted": len(proj["posted"])},
+        "suggestions": with_edit_state(live_suggestions(proj, skipped, posted_ids)),
+        "trash": sorted([dict(x, paid=is_paid(x)) for x in proj["suggestions"] if x.get("trashed")],
+                        key=lambda x: -x["trashed"]),
+        "posted": proj["posted"][::-1],
+        "claude": CLAUDE_BIN,
+        "runs": proj.get("runs", [])[-5:][::-1],
+        "roll": [x for x in proj.get("roll", []) if not any(p["id"] in posted_ids for p in x["photos"])],
+        "since_keep": proj.get("rolls_since_keep", 0),
+        "auto": SCORE_AUTO, "batch_max": SCORE_MAX_RUN,
+    }
+
+
+
+XHS_URL = re.compile(r"https?://[^\s，。！、\u3000<>\"']+")
+
+
+def clean_url(text):
+    """Accept a link or 小红书's share text ("… http://xhslink.com/xxx 复制本条信息…"); return the link."""
+    m = XHS_URL.search(str(text or ""))
+    if not m:
+        return ""
+    u = m.group(0).rstrip(".,)")
+    pu = urllib.parse.urlsplit(u)
+    if "xiaohongshu.com" in pu.netloc:  # drop tracking parameters, keep the note id (and xsec_token if any)
+        q = [(k, v) for k, v in urllib.parse.parse_qsl(pu.query) if k in ("xsec_token",)]
+        u = urllib.parse.urlunsplit((pu.scheme, pu.netloc, pu.path, urllib.parse.urlencode(q), ""))
+    return u
+
+
+def add_posted(proj, ids, url="", title="", suggestion=None):
+    """Record photos as posted. Same link = same post, so photos are added to it."""
+    ids = [i for i in ids if i]
+    if not ids:
+        return
+    for e in proj["posted"]:  # a photo belongs to one post only
+        e["photos"] = [x for x in e["photos"] if x not in ids]
+    proj["posted"] = [e for e in proj["posted"] if e["photos"]]
+    same = next((e for e in proj["posted"] if url and e.get("url") == url), None)
+    if same:
+        same["photos"] += ids
+        if title and not same.get("title"):
+            same["title"] = title
+    else:
+        proj["posted"].append({"time": time.time(), "photos": ids, "title": title, "url": url,
+                               "suggestion": suggestion})
+
+
+def with_edit_state(sets):
+    if not any(x.get("status") in ("queued", "ready") for x in sets):
+        return sets
+    idx = edit_index()
+    for x in sets:
+        if x.get("status") in ("queued", "ready"):
+            x["edit_state"] = {p["id"]: photo_edit_state(p["stem"], idx)[0] for p in x["photos"]}
+    return sets
+
+
+def is_paid(s):
+    """Sets that cost tokens (built by AI, or captioned by AI) are never deleted – only moved to the bin."""
+    return s.get("source") == "ai" or bool(s.get("captioned")) or bool(s.get("ai_filled"))
+
+
+def live_suggestions(proj, skipped, posted_ids):
+    """Suggestions not in the bin; posted photos are taken out of each set (sets need 2+ photos left)."""
+    out = []
+    for s in proj["suggestions"]:
+        if s.get("trashed"):
+            continue
+        left = [x for x in s["photos"] if x["id"] not in posted_ids]
+        if len(left) >= 2:
+            out.append(dict(s, photos=left, removed=len(s["photos"]) - len(left)))
+    return out
+
+
+def photo_projects(shoot, stem):
+    """Projects this photo belongs to, and whether/where it was posted (for the right-click menu)."""
+    shoot = resolve_shoot(shoot)
+    ctx = scan()
+    files = ctx["imports"].get(shoot, {}).get(stem)
+    if not files:
+        return []
+    g = photo_gps(shoot, files)
+    pid = shoot + "|" + stem
+    with PROJ_LOCK:
+        pr = load_projects()
+    out = []
+    for name, proj in pr.items():
+        how = shoot_match(proj, shoot)
+        member = in_area(g, proj.get("area")) and how != "excluded" if g else how in ("keyword", "manual")
+        post = next((e for e in proj["posted"] if pid in e["photos"]), None)
+        if member or post:
+            out.append({"name": name, "posted": bool(post), "url": (post or {}).get("url", ""),
+                        "title": (post or {}).get("title", "")})
+    return out
+
+def project_update(name, body):
+    with PROJ_LOCK:
+        pr = load_projects()
+        name, proj = get_project(pr, name)
+        if "shoot" in body:
+            s, mode = resolve_shoot(body["shoot"]), body.get("mode")
+            proj["include"] = [x for x in proj["include"] if nfc(x) != nfc(s)]
+            proj["exclude"] = [x for x in proj["exclude"] if nfc(x) != nfc(s)]
+            if mode == "include":
+                proj["include"].append(s)
+            elif mode == "exclude":
+                proj["exclude"].append(s)
+        if "keywords" in body:
+            proj["keywords"] = [k.strip() for k in body["keywords"] if k.strip()]
+        if "edit_prompt" in body:
+            proj["edit_prompt"] = str(body["edit_prompt"] or "")[:4000] if body["edit_prompt"] != "__default__" \
+                else EDIT_PROMPT_PIXELMATOR
+        if "context" in body:
+            proj["context"] = str(body["context"] or "")[:20000]
+        if "group_prompt" in body:
+            proj["group_prompt"] = str(body["group_prompt"])[:4000]
+        if "set_min" in body or "set_max" in body:
+            lo = max(2, min(9, int(body.get("set_min") or proj.get("set_min") or 3)))
+            proj["set_min"], proj["set_max"] = lo, max(lo, min(9, int(body.get("set_max") or proj.get("set_max") or 5)))
+        if "brief" in body:
+            proj["brief"] = str(body["brief"])[:2000]
+        if "post" in body or "photos" in body:  # mark a suggestion or some photos as posted
+            sug = next((s for s in proj["suggestions"] if s["id"] == body.get("post")), None)
+            ids = [p["id"] for p in sug["photos"]] if sug else [str(x) for x in body.get("photos", [])]
+            add_posted(proj, ids, clean_url(body.get("url")), (sug or {}).get("title", "") or body.get("title", ""),
+                       (sug or {}).get("id"))
+        if "unpost" in body:
+            proj["posted"] = [p for p in proj["posted"] if p.get("time") != body["unpost"]]
+        if "unpost_photo" in body:
+            for e in proj["posted"]:
+                e["photos"] = [x for x in e["photos"] if x != body["unpost_photo"]]
+            proj["posted"] = [e for e in proj["posted"] if e["photos"]]
+        if "merge_into" in body:  # add photos to an existing post
+            tgt = next((e for e in proj["posted"] if e.get("time") == body["merge_into"]), None)
+            ids = [str(x) for x in body.get("ids", [])]
+            if tgt and ids:
+                for e in proj["posted"]:
+                    e["photos"] = [x for x in e["photos"] if x not in ids]
+                tgt["photos"] += ids
+                proj["posted"] = [e for e in proj["posted"] if e["photos"]]
+        if "set_url" in body:
+            for e in proj["posted"]:
+                if e.get("time") == body["set_url"]:
+                    e["url"] = clean_url(body.get("url"))
+                    if body.get("title") is not None:
+                        e["title"] = str(body["title"])[:200]
+        for key, st in (("to_ready", "ready"), ("to_queued", "queued")):
+            for x in proj["suggestions"]:
+                if body.get(key) and x["id"] == body[key]:
+                    x["status"] = st
+        if "queue" in body or "unqueue" in body:
+            for x in proj["suggestions"]:
+                if x["id"] == body.get("queue"):
+                    x["status"], x["kept"] = "queued", time.time()
+                elif x["id"] == body.get("unqueue"):
+                    x["status"] = ""
+            if body.get("unqueue"):  # a free shuffle set goes back into the 🎲 feed; paid ones stay (🧠 tab)
+                x = next((y for y in proj["suggestions"] if y["id"] == body["unqueue"]), None)
+                if x and not is_paid(x):
+                    proj["suggestions"].remove(x)
+                    proj["roll"] = [dict(x, via="top", status="")] + proj.get("roll", [])
+        if body.get("clear_roll"):
+            proj["roll"] = []
+        if "keep_roll" in body:
+            roll_feedback(proj, body["keep_roll"], True)
+        if "dislike_roll" in body:
+            roll_feedback(proj, body["dislike_roll"], False)
+        for key in ("skip", "trash"):  # "skip" kept for old pages
+            for x in proj["suggestions"]:
+                if body.get(key) and x["id"] == body[key]:
+                    x["trashed"] = time.time()
+        if body.get("restore"):
+            for x in proj["suggestions"]:
+                if x["id"] == body["restore"]:
+                    x.pop("trashed", None)
+        if body.get("purge"):
+            x = next((y for y in proj["suggestions"] if y["id"] == body["purge"]), None)
+            if x and x.get("trashed"):
+                if is_paid(x):
+                    raise ValueError("AI-made sets are kept forever – they stay in the bin")
+                proj["suggestions"].remove(x)
+        save_projects(pr)
+    return project_summary(name)
+
+
+def create_project(name, keywords):
+    name = nfc(name).strip().replace("/", "-")
+    if not name:
+        raise ValueError("Name required")
+    with PROJ_LOCK:
+        pr = load_projects()
+        if any(nfc(k) == name for k in pr):
+            raise ValueError("Project exists")
+        p = json.loads(json.dumps(DEFAULT_PROJECTS["湘南101"]))
+        p.update(keywords=[k.strip() for k in keywords if k.strip()], area=None, brief=name)
+        pr[name] = p
+        save_projects(pr)
+    return {"ok": True, "name": name}
+
+
+# ---- AI
+def set_range(proj):
+    lo = max(2, min(9, int(proj.get("set_min") or 3)))
+    hi = max(lo, min(9, int(proj.get("set_max") or 5)))
+    return lo, hi
+
+
+def with_rules(prompt, proj, context=False):
+    """Put the photographer's own grouping instructions and set size into an AI prompt."""
+    lo, hi = set_range(proj)
+    rng = str(lo) if lo == hi else "%d to %d" % (lo, hi)
+    prompt = prompt.replace("3 to 5 photos", rng + " photos").replace("3–5 photo set", rng + " photo set")
+    edit = (proj.get("edit_prompt") or "").strip()
+    if edit:
+        prompt += ("\n\nHow to write editing advice (every 'note' / 'edits' field) – follow exactly:\n" + edit)
+    ctx = (proj.get("context") or "").strip()
+    if context and ctx:
+        prompt += ("\n\nSeries context from the photographer (posting rules, past posts, story style). "
+                   "Use it for grouping and writing; don't repeat ideas of past posts:\n" + ctx)
+    rules = (proj.get("group_prompt") or "").strip()
+    if rules:
+        prompt += ("\n\nThe photographer's own instructions for this project – follow them closely "
+                   "(they override the defaults above):\n" + rules)
+    return prompt
+
+
+def claude_json(prompt, cwd, timeout=900, model=None, effort=None):
+    """Run Claude Code headless in `cwd` (it may Read images there); return parsed JSON from its answer."""
+    env = dict(os.environ)
+    for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
+        env.pop(k, None)
+    try:
+        cmd = [CLAUDE_BIN, "-p", prompt, "--output-format", "json",
+               "--tools", "Read", "--allowedTools", "Read",        # only the Read tool …
+               "--strict-mcp-config",                              # … no MCP servers
+               "--system-prompt", AI_SYSTEM,                       # short prompt instead of Claude Code's
+               "--no-session-persistence"]
+        if model:
+            cmd += ["--model", model]
+        if effort:
+            cmd += ["--effort", effort]
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+    except FileNotFoundError:
+        raise RuntimeError("Can't find the claude command (%s)" % CLAUDE_BIN)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Claude took too long")
+    try:
+        meta = json.loads(r.stdout)
+    except ValueError:
+        raise RuntimeError(("claude failed: " + (r.stderr or r.stdout).strip())[:400])
+    text = meta.get("result") or ""
+    if meta.get("is_error") or r.returncode:
+        if "auth" in text.lower() or "login" in text.lower() or "oauth" in text.lower():
+            raise RuntimeError("Claude Code isn't logged in. Run `claude` in Terminal and type /login, then try again.")
+        raise RuntimeError(("claude: " + text)[:400])
+    m = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
+    raw = m.group(1) if m else text[text.find("{") if "{" in text else 0:]
+    try:
+        return json.loads(raw), meta.get("total_cost_usd")
+    except ValueError:
+        i, j = raw.find("{"), raw.rfind("}")
+        if i >= 0 and j > i:
+            return json.loads(raw[i:j + 1]), meta.get("total_cost_usd")
+        raise RuntimeError("Couldn't read Claude's answer: " + text[:300])
+
+
+def ai_image(p, size, dst):
+    """Write an upright JPEG of photo p (long side ~`size` px) to dst."""
+    path, data = image_for(p["shoot"], p["stem"], "thumb" if size <= 400 else "preview")
+    if size > 400 and data is not None:  # RAW: use the cached embedded preview + its orientation
+        d = os.path.join(IMPORT, p["shoot"])
+        raw = next((f for f in list_images(d).get(p["stem"], []) if os.path.splitext(f)[1].lower() in RAW_EXT), None)
+        emb = cache_path(os.path.join(d, raw), "emb") if raw else None
+        if emb and os.path.exists(emb):
+            try:
+                with open(emb + ".o") as f:
+                    o = int(f.read().strip() or 1)
+            except (OSError, ValueError):
+                o = 1
+            args = ["-s", "formatOptions", "82", "-Z", str(size)] + (["-r", ROTATE[o]] if o in ROTATE else [])
+            return sips(emb, dst, args)
+    if data is not None:
+        tmp = dst + ".src.jpg"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        path = tmp
+    if not path:
+        return False
+    if size <= 400 and path.endswith(".jpg"):
+        shutil.copy(path, dst)
+        return True
+    ok = sips(path, dst, ["-s", "formatOptions", "82", "-Z", str(size)])
+    if path.endswith(".src.jpg"):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return ok
+
+
+def contact_sheet(items, out, cols=6, cw=260, ch=300):
+    """items: [(jpg path, label)] -> one labeled grid image. Returns True on success."""
+    args = ["osascript", "-l", "JavaScript", SHEET_JS, out, str(cols), str(cw), str(ch)]
+    for f, label in items:
+        args += [f, label]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=120)
+        return r.stdout.strip() == "ok" and os.path.exists(out)
+    except Exception:
+        return False
+
+
+SCORE_PROMPT = """You are a photo editor helping a photographer with a long-running Xiaohongshu (小红书) series.
+Project: {brief}
+
+{source}
+For each photo, judge it as a candidate for a 小红书 post in this series:
+- composition, light, moment, mood, story; is it strong as-is or with a reasonable edit?
+- would it work in a 3–5 photo set?
+Score 1–10 (7+ = worth posting, 9+ = standout). Be strict and use the whole range.
+
+Reply with ONLY a JSON object, no prose:
+{{"photos": [{{"id": "<label>", "score": <1-10>, "subject": "<5-12 words, Chinese>",
+  "tags": ["<3-6 short Chinese tags: place, light/time of day, subject type, colour, mood>"],
+  "role": "<主图 | 配图 | 过渡>",
+  "note": "<one sentence in Chinese: why / what edit would lift it>"}}]}}
+Include every label exactly once."""
+
+COMPOSE_PROMPT = """You are a photo editor and 小红书 content planner for a photographer's series.
+Project: {brief}
+
+The current directory has the {n} strongest unposted photos ({files}). Some info per photo
+(shoot folder = date + place, picked = the photographer marked it as a keeper, earlier analysis):
+{info}
+
+Previously posted sets (don't repeat the same idea):
+{posted}
+
+Read ALL the images in one turn (parallel Read calls). Then propose {k} different post ideas. Each post is a set of 3 to 5 photos that work
+together (a shared colour, light, place, story, rhythm or contrast); order them as they'd appear.
+Prefer photos the photographer picked, but include an unpicked one when it's clearly strong.
+Each photo can be used in at most one idea.
+
+Write all text in Chinese. Reply with ONLY JSON:
+{{"posts": [{{
+  "photos": ["<id>", "<id>"],
+  "theme": "<short theme>",
+  "why": "<2–3 sentences: why these work together and the order>",
+  "edits": {{"<id>": "<concrete editing ideas: crop/ratio for 小红书 3:4, exposure, colour, retouching>"}},
+  "title": "<小红书 title, ≤20 chars, may use 1 emoji>",
+  "caption": "<post body, 3–6 short lines, personal tone, no hard sell>",
+  "tags": ["#湘南101", "..."]
+}}]}}"""
+
+AI = {"running": False, "step": "", "done": 0, "total": 0, "error": None, "project": None, "cost": 0.0}
+
+
+def ai_suggest(name, k=3, mode="suggest"):
+    if AI["running"]:
+        raise ValueError("AI is already working")
+    AI.update(running=True, step="Collecting photos…", done=0, total=0, error=None, project=name, cost=0.0,
+              mode=mode, set=None, job=time.time())
+
+    def run():
+        try:
+            with PROJ_LOCK:
+                pr = load_projects()
+                pname, proj = get_project(pr, name)
+            brief = proj["brief"] or pname
+            photos, _ = project_photos(proj)
+            pool = [p for p in photos if not p["rejected"] and not p["posted"]]
+            if not pool:
+                raise RuntimeError("No unposted photos in this project")
+            scores = dict(proj["scores"])
+            todo = [p for p in pool if p["id"] not in scores]
+            todo.sort(key=lambda p: (not p["picked"], -int(p["date"] or 0)))
+            todo = todo[:SCORE_MAX_RUN if mode == "analyze" else SCORE_AUTO]
+            batches = [todo[i:i + SCORE_BATCH] for i in range(0, len(todo), SCORE_BATCH)]
+            AI.update(total=len(batches) + (0 if mode == "analyze" else 1))
+            run_dir = os.path.join(CACHE, "ai", str(int(time.time())))
+            for bi, batch in enumerate(batches):
+                AI["step"] = "Analysing new photos (%d/%d)…" % (bi * SCORE_BATCH + len(batch), len(todo))
+                d = os.path.join(run_dir, "s%d" % bi)
+                tdir = os.path.join(d, "t")
+                os.makedirs(tdir, exist_ok=True)
+                ids = {}
+                for i, p in enumerate(batch):
+                    fid = "p%03d" % i
+                    if ai_image(p, 360, os.path.join(tdir, fid + ".jpg")):
+                        ids[fid] = p
+                if not ids:
+                    continue
+                if contact_sheet([(os.path.join(tdir, f + ".jpg"), f) for f in ids], os.path.join(d, "sheet.jpg")):
+                    shutil.rmtree(tdir, ignore_errors=True)
+                    source = ("sheet.jpg in the current directory is a contact sheet of %d photos; each photo's "
+                              "label (%s) is printed in yellow under it. Read it once." % (len(ids), ", ".join(ids)))
+                else:  # fallback: separate files
+                    for f in ids:
+                        os.replace(os.path.join(tdir, f + ".jpg"), os.path.join(d, f + ".jpg"))
+                    source = "The current directory has %d photo previews: %s. Labels = file names without .jpg." % (
+                        len(ids), ", ".join(f + ".jpg" for f in ids))
+                res, cost = claude_json(with_rules(SCORE_PROMPT.format(brief=brief, source=source), proj), d,
+                                        model=SCORE_MODEL, effort="low")
+                AI["cost"] += cost or 0
+                for r in res.get("photos", []):
+                    p = ids.get(str(r.get("id", "")).replace(".jpg", ""))
+                    if p:
+                        scores[p["id"]] = {"score": float(r.get("score") or 0), "subject": r.get("subject", ""),
+                                           "tags": [str(t) for t in (r.get("tags") or [])][:8],
+                                           "role": r.get("role", ""), "note": r.get("note", ""),
+                                           "model": SCORE_MODEL, "t": time.time()}
+                with PROJ_LOCK:  # save progress after every batch
+                    pr = load_projects()
+                    pr[pname]["scores"].update({p["id"]: scores[p["id"]] for p in ids.values() if p["id"] in scores})
+                    save_projects(pr)
+                AI["done"] = bi + 1
+
+            if mode == "analyze":
+                with PROJ_LOCK:
+                    pr = load_projects()
+                    pr[pname].setdefault("runs", []).append({"time": time.time(), "mode": "analyze",
+                                                             "scored": len(todo), "cost": round(AI["cost"], 4)})
+                    save_projects(pr)
+                AI.update(done=AI["total"], step="Analysed %d photos" % len(todo))
+                shutil.rmtree(run_dir, ignore_errors=True)
+                return
+            AI["step"] = "Building post ideas…"
+            used = {pid for s in proj["suggestions"] if not s.get("trashed") for pid in
+                    (x["id"] for x in s["photos"])}
+            queued = queued_ids(proj)
+            cand = [p for p in pool if p["id"] in scores and p["id"] not in queued and scores[p["id"]]["score"] >= 6] or \
+                   [p for p in pool if p["id"] in scores and p["id"] not in queued]
+            weight = {p["id"]: max(scores[p["id"]]["score"] - 4, 0.5) ** 2 * (1.4 if p["picked"] else 1)
+                      * (0.4 if p["id"] in used else 1) for p in cand}
+            final, per_shoot = [], {}
+            while cand and len(final) < FINAL_POOL:  # weighted random, max 5 per shoot
+                p = _wpick(cand, [weight[c["id"]] for c in cand])
+                cand.remove(p)
+                if per_shoot.get(p["shoot"], 0) >= 5:
+                    continue
+                final.append(p)
+                per_shoot[p["shoot"]] = per_shoot.get(p["shoot"], 0) + 1
+            if len(final) < 2:
+                raise RuntimeError("Not enough scored photos yet")
+            d = os.path.join(run_dir, "final")
+            os.makedirs(d, exist_ok=True)
+            ids, info = {}, []
+            for i, p in enumerate(final):
+                fid = "f%02d" % i
+                if ai_image(p, FINAL_PX, os.path.join(d, fid + ".jpg")):
+                    ids[fid] = p
+                    sc = scores[p["id"]]
+                    info.append("- %s: shoot \"%s\", %s, score %.0f, %s%s%s %s" % (
+                        fid, p["shoot"], "picked" if p["picked"] else "not marked", sc["score"], sc.get("subject", ""),
+                        (" [" + "、".join(sc.get("tags") or []) + "]") if sc.get("tags") else "",
+                        (" role: " + sc["role"]) if sc.get("role") else "", sc.get("note", "")))
+            posted = "\n".join("- " + (x.get("title") or ", ".join(x["photos"])) for x in proj["posted"][-10:]) or "(none yet)"
+            res, cost = claude_json(with_rules(COMPOSE_PROMPT.format(brief=brief, n=len(ids), k=k,
+                                                          files=", ".join(f + ".jpg" for f in ids),
+                                                          info="\n".join(info), posted=posted), proj, True), d,
+                                    model=COMPOSE_MODEL)
+            AI["cost"] += cost or 0
+            new = []
+            for post in res.get("posts", []):
+                ps = [ids[x.replace(".jpg", "")] for x in post.get("photos", []) if x.replace(".jpg", "") in ids]
+                if len(ps) < 2:
+                    continue
+                edits = {ids[k2.replace(".jpg", "")]["id"]: v for k2, v in (post.get("edits") or {}).items()
+                         if k2.replace(".jpg", "") in ids}
+                new.append({
+                    "id": "s%d%d" % (int(time.time()), len(new)), "time": time.time(),
+                    "photos": [{"id": p["id"], "shoot": p["shoot"], "stem": p["stem"], "picked": p["picked"],
+                                "score": scores[p["id"]]["score"], "edit": edits.get(p["id"], "")} for p in ps],
+                    "theme": post.get("theme", ""), "why": post.get("why", ""), "title": post.get("title", ""),
+                    "caption": post.get("caption", ""), "tags": post.get("tags", []), "source": "ai",
+                })
+            if not new:
+                raise RuntimeError("Claude didn't return any usable sets")
+            with PROJ_LOCK:
+                pr = load_projects()
+                pr[pname]["suggestions"] = new + pr[pname]["suggestions"]  # keep every earlier set
+                pr[pname].setdefault("runs", []).append({"time": time.time(), "mode": "suggest",
+                                                         "scored": len(todo), "cost": round(AI["cost"], 4)})
+                save_projects(pr)
+            AI["done"] = AI["total"]
+            AI["step"] = "Done – %d new ideas" % len(new)
+            shutil.rmtree(run_dir, ignore_errors=True)
+        except Exception as e:
+            AI["error"] = str(e)
+            AI["step"] = "Error"
+        finally:
+            AI["running"] = False
+
+    threading.Thread(target=run, daemon=True).start()
+    return dict(AI)
+
+
+
+# ---------------------------------------------------------------- shuffle (0 tokens)
+# Builds 3–5 photo sets locally from the cached AI analysis (score, tags, role, notes).
+# 👍 keeps a set and boosts its tags, 👎 blocks that combination and lowers its shared tags.
+import random as _rnd
+
+ROLL_MIN_SCORE = 5
+CAPTION_MODEL = os.environ.get("PHOTOFLOW_CAPTION_MODEL", "sonnet")
+
+
+# tags derived from the one-line description, for photos analysed before tags existed (0 tokens)
+TAG_WORDS = [
+    ("黄昏", ["黄昏", "夕阳", "日落", "夕照", "晚霞", "余晖", "暮色"]), ("蓝调", ["蓝调", "日落后", "暮光"]),
+    ("夜景", ["夜", "灯光", "烟花", "花火"]), ("晴天", ["蓝天", "晴", "白天", "正午"]),
+    ("逆光", ["逆光"]), ("剪影", ["剪影"]), ("粉紫", ["粉紫", "粉色", "粉橙", "紫"]), ("金色", ["金色", "金光"]),
+    ("江之岛", ["江之岛", "江ノ島", "江の島"]), ("灯塔", ["灯塔"]), ("富士山", ["富士"]), ("镰仓", ["镰仓", "鎌倉"]),
+    ("江之电", ["江之电", "电车", "道口"]), ("鹄沼", ["鹄沼", "鵠沼"]), ("海浪", ["海浪", "浪花", "浪边"]),
+    ("沙滩", ["沙滩", "海滩"]), ("海面", ["海面", "海平线", "倒影"]), ("街道", ["马路", "斑马线", "路口", "街", "电线杆", "小店"]),
+    ("排球", ["排球"]), ("冲浪", ["冲浪"]), ("人物", ["人", "少年", "女孩", "男生", "情侣", "人群"]),
+    ("背影", ["背影"]), ("自拍", ["自拍"]), ("动物", ["狗", "鸟", "猫", "海鸟"]), ("祭典", ["祭", "神轿", "活动"]),
+]
+
+
+GENERIC_TAGS = {"人物", "黄昏", "海面", "沙滩"}
+
+
+def derived_tags(sc):
+    if sc.get("tags"):
+        return set(sc["tags"])
+    text = sc.get("subject", "") + " " + sc.get("note", "")[:20]
+    return {t for t, words in TAG_WORDS if any(w in text for w in words)}
+
+
+def _num(stem):
+    m = re.search(r"(\d+)$", stem)
+    return int(m.group(1)) if m else None
+
+
+def _near_dup(a, b):
+    """Same shoot and frame numbers within 3 → probably a burst / near-duplicate."""
+    if a["shoot"] != b["shoot"]:
+        return False
+    x, y = _num(a["stem"]), _num(b["stem"])
+    return x is not None and y is not None and abs(x - y) <= 3
+
+
+def _wpick(items, weights):
+    tot = sum(weights)
+    if not items or tot <= 0:
+        return None
+    return _rnd.choices(items, weights=weights, k=1)[0]
+
+
+def _combo_key(ids):
+    return "||".join(sorted(ids))
+
+
+def queued_ids(proj):
+    return {x["id"] for s in proj["suggestions"] if s.get("status") in ("queued", "ready") and not s.get("trashed")
+            for x in s["photos"]}
+
+
+def local_roll(name, n=3, where="top"):
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+    photos, _ = project_photos(proj)
+    scores = proj["scores"]
+    elig = [p for p in photos if not p["rejected"] and not p["posted"] and p["id"] in scores
+            and scores[p["id"]].get("score", 0) >= ROLL_MIN_SCORE]
+    if len(elig) < 2:
+        raise ValueError("Not enough analysed photos yet – press “Analyse more photos” first")
+    prefs = proj.get("prefs", {})
+    disliked = set(proj.get("disliked", []))
+    seen = dict(proj.get("seen", {}))
+    if sum(1 for p in elig if seen.get(p["id"])) > 0.7 * len(elig):
+        seen = {}  # everything has been shown – start a new cycle
+    queued = queued_ids(proj)
+    elig = [p for p in elig if p["id"] not in queued]
+    if len(elig) < 2:
+        raise ValueError("Every analysed photo is already in a queued set – analyse more photos")
+    saved = {x["id"] for s in proj["suggestions"] for x in s["photos"]}
+
+    def tags(p):
+        return derived_tags(scores[p["id"]])
+
+    def base(p):
+        sc = scores[p["id"]]
+        w = max(sc.get("score", 0) - 4, 0.5) ** 2
+        w *= 1.4 if p["picked"] else 1
+        w /= 1 + 1.5 * seen.get(p["id"], 0)
+        w *= 0.5 if p["id"] in saved else 1
+        pref = sum(prefs.get(t, 0) for t in tags(p)) * 0.15
+        return w * math.exp(max(-1.0, min(1.2, pref)))
+
+    lo, hi = set_range(proj)
+    used, sets = set(), []
+    for i in range(n):
+        for _attempt in range(8):
+            pool = [p for p in elig if p["id"] not in used]
+            hero = _wpick(pool, [base(p) * (1.3 if scores[p["id"]].get("role") == "主图" else 1) for p in pool])
+            if not hero:
+                break
+            mode = "contrast" if _rnd.random() < 0.25 else "match"
+            sizes = list(range(lo, hi + 1))
+            size = _rnd.choices(sizes, weights=[1 / (1 + 0.4 * i) for i in range(len(sizes))])[0]
+            members = [hero]
+            for _ in range(size - 1):
+                ref = tags(hero)
+                cands = [c for c in pool if c not in members and not any(_near_dup(c, m) for m in members)]
+                ws = []
+                for c in cands:
+                    shared = sum(0.4 if t in GENERIC_TAGS else 1 for t in tags(c) & ref)
+                    other_day = c["date"] != hero["date"]
+                    if mode == "match":
+                        sim = 0.4 + 1.6 * shared + (0.5 if other_day else 0)
+                    else:  # contrast: something in common (place…), but a different day/light
+                        sim = (2.5 if 0.4 <= shared <= 2 else 0.4) * (1.5 if other_day else 0.6)
+                    ws.append(sim * base(c))
+                c = _wpick(cands, ws)
+                if c:
+                    members.append(c)
+            if len(members) >= 2 and _combo_key(m["id"] for m in members) not in disliked:
+                break
+        else:
+            continue
+        if len(members) < 2:
+            break
+        used.update(m["id"] for m in members)
+        common = set.intersection(*[tags(m) for m in members])
+        rank = lambda t: (t in GENERIC_TAGS, -prefs.get(t, 0))
+        theme_tags = sorted(common, key=rank)[:3]
+        if not theme_tags or all(t in GENERIC_TAGS for t in theme_tags):  # add what makes the hero distinctive
+            theme_tags = (theme_tags + [t for t in sorted(tags(hero), key=rank) if t not in theme_tags])[:3]
+        if mode == "match":
+            why = ("共同点：" + "、".join(sorted(common))) if common else "风格相近的一组"
+        else:
+            why = "对比组：" + ("同在「%s」，" % "、".join(sorted(common)) if common else "") + "不同的光线与时刻"
+        why += "。主图：%s（%.0f 分）" % (scores[hero["id"]].get("subject", hero["stem"]), scores[hero["id"]].get("score", 0))
+        sets.append({
+            "id": "r%d%d" % (int(time.time() * 1000), i), "time": time.time(), "local": True, "mode": mode,
+            "theme": " · ".join(theme_tags), "why": why, "title": "", "caption": "", "tags": [],
+            "photos": [{"id": m["id"], "shoot": m["shoot"], "stem": m["stem"], "picked": m["picked"],
+                        "score": scores[m["id"]].get("score", 0), "edit": scores[m["id"]].get("note", ""),
+                        "subject": scores[m["id"]].get("subject", ""), "tags": sorted(tags(m)),
+                        "role": scores[m["id"]].get("role", "")} for m in members],
+        })
+    with PROJ_LOCK:
+        pr = load_projects()
+        proj = pr[pname]
+        for s in sets:
+            for x in s["photos"]:
+                seen[x["id"]] = seen.get(x["id"], 0) + 1
+        proj["seen"] = seen
+        batch = proj.get("roll_n", 0) + 1
+        proj["roll_n"] = batch
+        for s_ in sets:
+            s_["batch"], s_["bt"], s_["via"] = batch, time.time(), where
+        if where == "bottom":
+            proj["roll"] = (proj.get("roll", []) + sets)[-600:]
+        else:
+            proj["roll"] = (sets + proj.get("roll", []))[:600]
+        proj["rolls_since_keep"] = proj.get("rolls_since_keep", 0) + 1
+        save_projects(pr)
+    return {"sets": sets, "batch": proj["roll_n"], "since_keep": proj["rolls_since_keep"], "eligible": len(elig)}
+
+
+def roll_feedback(proj, set_id, like):
+    s = next((x for x in proj.get("roll", []) if x["id"] == set_id), None)
+    if not s:
+        return
+    proj["roll"] = [x for x in proj["roll"] if x["id"] != set_id]
+    prefs = proj.setdefault("prefs", {})
+    all_tags = [set(p.get("tags") or []) for p in s["photos"]]
+    if like:
+        for t in set().union(*all_tags):
+            prefs[t] = min(10, prefs.get(t, 0) + 1)
+        proj["suggestions"].insert(0, dict(s, kept=time.time(), status="queued", source="roll"))
+        proj["rolls_since_keep"] = 0
+    else:
+        for t in set.intersection(*all_tags) if all_tags else []:
+            prefs[t] = max(-5, prefs.get(t, 0) - 0.5)
+        proj.setdefault("disliked", []).append(_combo_key(p["id"] for p in s["photos"]))
+        proj["disliked"] = proj["disliked"][-500:]
+
+
+CAPTION_PROMPT = """You are a 小红书 content planner and photo editor for a photographer's series.
+Project: {brief}
+
+The photographer picked this set of {n} photos for one post: {files} (in that order).
+What we know about each (from an earlier analysis):
+{info}
+
+Read ALL the images in one turn (parallel Read calls). Write in Chinese. Reply with ONLY JSON:
+{{"order": ["<id>", ...],
+  "theme": "<short theme>",
+  "why": "<1–2 sentences: why these work together and the order>",
+  "edits": {{"<id>": "<concrete editing ideas: crop/ratio for 小红书 3:4, exposure, colour, local adjustments>"}},
+  "title": "<小红书 title, ≤20 chars, may use 1 emoji>",
+  "caption": "<post body, 3–6 short lines, personal tone, no hard sell>",
+  "tags": ["#湘南101", "..."]}}"""
+
+
+def ai_caption(name, set_id, post_no=""):
+    if AI["running"]:
+        raise ValueError("AI is already working")
+    AI.update(running=True, step="Writing the caption…", done=0, total=1, error=None, project=name, cost=0.0,
+              mode="caption", set=set_id, job=time.time())
+
+    def run():
+        run_dir = os.path.join(CACHE, "ai", "c%d" % int(time.time()))
+        try:
+            with PROJ_LOCK:
+                pr = load_projects()
+                pname, proj = get_project(pr, name)
+            s = next((x for x in proj["suggestions"] if x["id"] == set_id), None)
+            if not s:
+                raise RuntimeError("Set not found")
+            post_no_line = ("\n\nThis post's number in the series: %s." % post_no) if post_no else \
+                "\n\nThe post number is not known yet: write it as 「第N篇」/「N/101」 so the photographer can fill it in."
+            os.makedirs(run_dir, exist_ok=True)
+            ids, info = {}, []
+            for i, p in enumerate(s["photos"]):
+                fid = "f%d" % (i + 1)
+                if ai_image(p, FINAL_PX, os.path.join(run_dir, fid + ".jpg")):
+                    ids[fid] = p
+                    info.append("- %s: %s, %s [%s] %s" % (fid, p["shoot"], p.get("subject", ""),
+                                                          "、".join(p.get("tags") or []), p.get("edit", "")))
+            res, cost = claude_json(with_rules(CAPTION_PROMPT.format(brief=proj["brief"] or pname, n=len(ids),
+                                                          files=", ".join(f + ".jpg" for f in ids),
+                                                          info="\n".join(info)) + post_no_line, proj, True), run_dir,
+                                    model=CAPTION_MODEL)
+            AI["cost"] += cost or 0
+            order = [ids[x.replace(".jpg", "")] for x in res.get("order", []) if x.replace(".jpg", "") in ids]
+            if sorted(p["id"] for p in order) != sorted(p["id"] for p in ids.values()):
+                order = list(ids.values())
+            fid_of = {p["id"]: f for f, p in ids.items()}
+            edits = res.get("edits") or {}
+            with PROJ_LOCK:
+                pr = load_projects()
+                for x in pr[pname]["suggestions"]:
+                    if x["id"] == set_id:
+                        x["photos"] = [dict(p, edit=edits.get(fid_of[p["id"]]) or p.get("edit", "")) for p in order]
+                        x.update(theme=res.get("theme") or x.get("theme", ""), why=res.get("why") or x.get("why", ""),
+                                 title=res.get("title", ""), caption=res.get("caption", ""), tags=res.get("tags", []),
+                                 local=False, captioned=time.time())
+                pr[pname].setdefault("runs", []).append({"time": time.time(), "mode": "caption", "scored": 0,
+                                                         "cost": round(AI["cost"], 4)})
+                save_projects(pr)
+            AI.update(done=1, step="Caption ready")
+        except Exception as e:
+            AI["error"] = str(e)
+            AI["step"] = "Error"
+        finally:
+            AI["running"] = False
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+    threading.Thread(target=run, daemon=True).start()
+    return dict(AI)
+
+
+
+
+# ---------------------------------------------------------------- edit a set: remove / add / auto-fill (0 tokens)
+def _find_set(proj, set_id):
+    for lst in (proj.get("roll", []), proj["suggestions"]):
+        for x in lst:
+            if x["id"] == set_id:
+                return x
+    return None
+
+
+def _photo_entry(p, sc, auto=False):
+    return {"id": p["id"], "shoot": p["shoot"], "stem": p["stem"], "picked": p["picked"],
+            "score": sc.get("score", 0), "edit": sc.get("note", ""), "subject": sc.get("subject", ""),
+            "tags": sorted(derived_tags(sc)), "role": sc.get("role", ""), "auto": auto}
+
+
+def _candidates(proj, s, limit=None):
+    """Analysed, unposted, unrejected photos not in this set or another queued set, ranked by fit with the set."""
+    photos, _ = project_photos(proj)
+    scores = proj["scores"]
+    inset = {x["id"] for x in s["photos"]}
+    queued = queued_ids(proj) - inset
+    anchors = [x for x in s["photos"] if not x.get("auto")] or s["photos"]
+    atags = [derived_tags(scores.get(x["id"], {})) for x in anchors]
+    union = set().union(*atags) if atags else set()
+    common = set.intersection(*atags) if atags else set()
+    prefs = proj.get("prefs", {})
+    out = []
+    for p in photos:
+        if p["id"] in inset or p["id"] in queued or p["rejected"] or p["posted"] or p["id"] not in scores:
+            continue
+        if any(_near_dup(p, x) for x in s["photos"]):
+            continue
+        sc = scores[p["id"]]
+        t = derived_tags(sc)
+        fit = sum(0.4 if g in GENERIC_TAGS else 1 for g in t & union) + \
+            sum(0.6 if g in GENERIC_TAGS else 1.5 for g in t & common)
+        quality = max(sc.get("score", 0) - 4, 0.5)
+        pref = math.exp(max(-1.0, min(1.2, 0.15 * sum(prefs.get(g, 0) for g in t))))
+        out.append((p, sc, (0.5 + fit) * quality * pref * (1.3 if p["picked"] else 1)))
+    out.sort(key=lambda r: -r[2])
+    return out[:limit] if limit else out
+
+
+def _retheme(s, scores):
+    anchors = [x for x in s["photos"] if not x.get("auto")] or s["photos"]
+    common = set.intersection(*[derived_tags(scores.get(x["id"], {})) for x in anchors]) if anchors else set()
+    rank = lambda t: (t in GENERIC_TAGS, t)
+    tt = sorted(common, key=rank)[:3]
+    if tt:
+        s["theme"] = " · ".join(tt)
+    s["edited"] = time.time()
+
+
+def set_edit(name, set_id, op, photo=None, n=None):
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+        s = _find_set(proj, set_id)
+        if not s:
+            raise KeyError("This set is gone – shuffle again")
+        scores = proj["scores"]
+        if op == "remove":
+            s["photos"] = [x for x in s["photos"] if x["id"] != photo]
+        elif op == "order":  # photo = list of ids in the new order
+            want = [str(x) for x in (photo or [])]
+            byid = {x["id"]: x for x in s["photos"]}
+            if sorted(want) != sorted(byid):
+                raise ValueError("Order doesn't match the set – refresh the page")
+            s["photos"] = [byid[i] for i in want]
+        elif op == "keep":  # mark a photo as one you want (an anchor for 补全)
+            for x in s["photos"]:
+                if x["id"] == photo:
+                    x["auto"] = False
+        elif op == "add":
+            if photo not in {x["id"] for x in s["photos"]}:
+                p = next((c for c, _, _ in _candidates(proj, s) if c["id"] == photo), None)
+                if not p:
+                    raise KeyError("That photo can't be added (posted, rejected or queued elsewhere?)")
+                s["photos"].append(_photo_entry(p, scores[photo]))
+        elif op == "fill":  # keep your photos, (re)draw the rest
+            lo, hi = set_range(proj)
+            target = max(len([x for x in s["photos"] if not x.get("auto")]) + 1, min(9, int(n or hi)))
+            s["photos"] = [x for x in s["photos"] if not x.get("auto")]
+            cands = _candidates(proj, s)
+            while len(s["photos"]) < target and cands:
+                pick = _wpick(cands, [w for _, _, w in cands])
+                cands.remove(pick)
+                p, sc, _ = pick
+                if any(_near_dup(p, x) for x in s["photos"]):
+                    continue
+                s["photos"].append(_photo_entry(p, sc, auto=True))
+        else:
+            raise ValueError("unknown op")
+        _retheme(s, scores)
+        save_projects(pr)
+        return s
+
+
+def set_candidates(name, set_id, limit=60):
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+    s = _find_set(proj, set_id)
+    if not s:
+        raise KeyError("This set is gone – shuffle again")
+    return [_photo_entry(p, sc) for p, sc, _ in _candidates(proj, s, limit)]
+
+
+
+
+# ---------------------------------------------------------------- 🧠 AI 补全: fill a set following your own idea
+FILL_MODEL = os.environ.get("PHOTOFLOW_FILL_MODEL", "sonnet")
+FILL_PROMPT = """You are a photo editor helping a photographer finish a 小红书 post for their series.
+Project: {brief}
+
+The photographer has started a set and wants it completed to {target} photos.
+Their idea for this post (follow it closely): {idea}
+
+sheet.jpg is a contact sheet. Photos labelled K1, K2… are the ones the photographer already chose – they stay.
+Photos labelled c01, c02… are candidates from their library. Notes per photo:
+{info}
+
+Read sheet.jpg (one Read). Choose {need} candidate(s) that best realise the idea together with the K photos,
+then give the final order of the whole set as it should appear in the post (it can reorder K photos too).
+Write text in Chinese. Reply with ONLY JSON:
+{{"add": ["c..", ...], "order": ["K1", "c..", ...], "theme": "<short theme>", "why": "<1–2 sentences: how the set tells the idea, why this order – refer to photos as 第1张, 第2张… by their position in your final order, never by label>"}}"""
+
+
+def _idea_words(idea):
+    """2–4 character chunks of the idea, to pull matching photos into the candidate list."""
+    words = set()
+    for run in re.findall(r"[一-鿿぀-ヿA-Za-z0-9]+", idea or ""):
+        for n in (2, 3, 4):
+            for i in range(0, max(0, len(run) - n + 1)):
+                words.add(run[i:i + n])
+    return words
+
+
+def ai_fill(name, set_id, idea="", target=None):
+    if AI["running"]:
+        raise ValueError("AI is already working")
+    AI.update(running=True, step="AI 补全 – choosing photos…", done=0, total=1, error=None, project=name, cost=0.0,
+              mode="fill", set=set_id, job=time.time())
+
+    def run():
+        run_dir = os.path.join(CACHE, "ai", "fill%d" % int(time.time()))
+        try:
+            with PROJ_LOCK:
+                pr = load_projects()
+                pname, proj = get_project(pr, name)
+            s = _find_set(proj, set_id)
+            if not s:
+                raise RuntimeError("Set not found")
+            lo, hi = set_range(proj)
+            keep = [x for x in s["photos"] if not x.get("auto")] or s["photos"]
+            tgt = max(len(keep) + 1, min(9, int(target or hi)))
+            need = tgt - len(keep)
+            work = dict(s, photos=keep)
+            ranked = _candidates(proj, work)
+            words = _idea_words(idea)
+            if words:  # photos whose description matches the idea come first, then the best fits
+                hit = [r for r in ranked if any(w in (r[1].get("subject", "") + " ".join(derived_tags(r[1])) + r[0]["shoot"]) for w in words)]
+                pool = hit[:14] + [r for r in ranked if r not in hit[:14]]
+            else:
+                pool = ranked
+            cands = pool[:30 - len(keep)]
+            if not cands:
+                raise RuntimeError("No candidate photos left")
+            os.makedirs(os.path.join(run_dir, "t"), exist_ok=True)
+            items, labels, info = [], {}, []
+            for i, x in enumerate(keep):
+                lab = "K%d" % (i + 1)
+                f = os.path.join(run_dir, "t", lab + ".jpg")
+                if ai_image(x, 360, f):
+                    items.append((f, lab))
+                    labels[lab] = ("keep", x)
+                    sc = proj["scores"].get(x["id"], {})
+                    info.append("- %s (chosen): %s [%s]" % (lab, sc.get("subject", ""), "、".join(sorted(derived_tags(sc)))))
+            for i, (p, sc, _) in enumerate(cands):
+                lab = "c%02d" % (i + 1)
+                f = os.path.join(run_dir, "t", lab + ".jpg")
+                if ai_image(p, 360, f):
+                    items.append((f, lab))
+                    labels[lab] = ("cand", p, sc)
+                    info.append("- %s: %s, %s [%s] %.0f分" % (lab, p["shoot"], sc.get("subject", ""),
+                                                             "、".join(sorted(derived_tags(sc))), sc.get("score", 0)))
+            if not contact_sheet(items, os.path.join(run_dir, "sheet.jpg")):
+                raise RuntimeError("Couldn't build the contact sheet")
+            prompt = FILL_PROMPT.format(brief=proj["brief"] or pname, target=tgt, need=need,
+                                        idea=(idea or "（没有特别说明：让整组更完整、更有故事感）"), info="\n".join(info))
+            res, cost = claude_json(with_rules(prompt, proj, True), run_dir, model=FILL_MODEL, effort="low")
+            AI["cost"] += cost or 0
+            add = [a for a in res.get("add", []) if a in labels and labels[a][0] == "cand"][:need]
+            if not add:
+                raise RuntimeError("AI didn't pick any photos")
+            chosen = {lab: (_photo_entry(labels[lab][1], labels[lab][2], auto=True) if labels[lab][0] == "cand"
+                            else labels[lab][1]) for lab in [k for k, v in labels.items() if v[0] == "keep"] + add}
+            order = [lab for lab in res.get("order", []) if lab in chosen]
+            order += [lab for lab in chosen if lab not in order]
+            with PROJ_LOCK:
+                pr = load_projects()
+                proj = pr[pname]
+                s = _find_set(proj, set_id)
+                if not s:
+                    raise RuntimeError("Set was removed meanwhile")
+                s["photos"] = [chosen[lab] for lab in order]
+                s["theme"] = res.get("theme") or s.get("theme", "")
+                s["why"] = res.get("why") or s.get("why", "")
+                s["ai_filled"], s["fill_idea"] = time.time(), idea
+                proj.setdefault("runs", []).append({"time": time.time(), "mode": "fill", "scored": 0,
+                                                    "cost": round(AI["cost"], 4)})
+                save_projects(pr)
+            AI.update(done=1, step="AI 补全 done – %d photo%s added" % (len(add), "s" if len(add) > 1 else ""))
+        except Exception as e:
+            AI["error"] = str(e)
+            AI["step"] = "Error"
+        finally:
+            AI["running"] = False
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+    threading.Thread(target=run, daemon=True).start()
+    return dict(AI)
+
+
+
+
+# ---------------------------------------------------------------- 成图: edit status, platform versions, export
+# A photo's "master" is its newest export in 03_Export (made from the .pxd in 02_Working/PImages).
+# Each platform gets a version: a file you made yourself (found by aspect ratio or chosen by you),
+# or a crop of the master that PhotoFlow renders (full resolution, JPEG 97, 4:4:4, ICC kept).
+PLATFORMS = [
+    {"id": "xhs", "name": "小红书", "ratio": [3, 4], "label": "3:4"},
+    {"id": "ig", "name": "Instagram", "ratio": [4, 5], "label": "4:5"},
+    {"id": "x", "name": "X", "ratio": None, "label": "原比例"},
+]
+PLAT = {p["id"]: p for p in PLATFORMS}
+MASTER_DIRS = [os.path.join(ROOT, "03_Export")]
+DISTRIBUTE = os.path.join(ROOT, "05_Distribute")
+OUT_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".heic", ".heif"}
+MAGICK = next((p for p in ["/opt/homebrew/bin/magick", "/usr/local/bin/magick", shutil.which("magick") or ""]
+               if p and os.path.exists(p)), None)
+_SIZE = {}
+
+
+def img_size(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    ck = (path, st.st_mtime, st.st_size)
+    if ck not in _SIZE:
+        try:
+            r = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", path],
+                               capture_output=True, text=True, timeout=30)
+            w = int(re.search(r"pixelWidth: (\d+)", r.stdout).group(1))
+            h = int(re.search(r"pixelHeight: (\d+)", r.stdout).group(1))
+            _SIZE[ck] = (w, h)
+        except Exception:
+            _SIZE[ck] = None
+    return _SIZE[ck]
+
+
+def edit_index():
+    """key -> {"pxd": [(mtime, path)], "out": [(mtime, path)]} for edited (.pxd) and exported files."""
+    idx = {}
+    for d in subdirs(EDITED):
+        full = os.path.join(EDITED, d)
+        for n in os.listdir(full):
+            if n.startswith(".") or not n.lower().endswith(".pxd"):
+                continue
+            k = key_of(n)
+            if k:
+                p = os.path.join(full, n)
+                idx.setdefault(k, {"pxd": [], "out": []})["pxd"].append((os.path.getmtime(p), p))
+    for root in MASTER_DIRS:
+        for dp, dns, fns in os.walk(root):
+            dns[:] = [x for x in dns if not x.startswith(".")]
+            for n in fns:
+                if n.startswith(".") or os.path.splitext(n)[1].lower() not in OUT_EXT:
+                    continue
+                k = key_of(n)
+                if k:
+                    p = os.path.join(dp, n)
+                    idx.setdefault(k, {"pxd": [], "out": []})["out"].append((os.path.getmtime(p), p))
+    return idx
+
+
+def photo_edit_state(stem, idx):
+    """('raw' | 'editing' | 'done', master path, all exported paths)"""
+    e = idx.get(key_of(stem)) or {"pxd": [], "out": []}
+    outs = sorted(e["out"], reverse=True)
+    pxd_t = max((t for t, _ in e["pxd"]), default=None)
+    if outs and (pxd_t is None or outs[0][0] >= pxd_t - 5):
+        state = "done"
+    elif e["pxd"] or outs:
+        state = "editing"
+    else:
+        state = "raw"
+    # master: newest export whose ratio isn't obviously a platform crop, else the newest
+    master = outs[0][1] if outs else None
+    return state, master, [p for _, p in outs]
+
+
+def _ratio_ok(size, r, tol=0.015):
+    if not size or not r:
+        return False
+    return abs(size[0] / size[1] - r[0] / r[1]) <= tol * (r[0] / r[1])
+
+
+def default_crop(size, r):
+    """Largest centred crop of ratio r, as [x, y, w, h] in 0–1 of the master."""
+    if not size or not r:
+        return [0, 0, 1, 1]
+    W, H = size
+    want = r[0] / r[1]
+    if W / H > want:  # too wide → trim the sides
+        w = H * want / W
+        return [round((1 - w) / 2, 4), 0, round(w, 4), 1]
+    h = W / want / H
+    return [0, round((1 - h) / 2, 4), 1, round(h, 4)]
+
+
+def set_versions(proj, s, idx=None):
+    """Rows for the 成图 table: per photo, its edit state, master and the version for each platform."""
+    idx = idx or edit_index()
+    over = s.get("versions", {})
+    rows = []
+    for p in s["photos"]:
+        state, master, outs = photo_edit_state(p["stem"], idx)
+        msize = img_size(master) if master else None
+        cells = {}
+        for pl in PLATFORMS:
+            o = over.get(p["id"], {}).get(pl["id"])
+            if o and o.get("mode") == "file" and o.get("file") and os.path.exists(o["file"]):
+                cells[pl["id"]] = {"mode": "file", "file": o["file"], "size": img_size(o["file"]), "chosen": True}
+                continue
+            if pl["ratio"] is None:  # X: the master as it is
+                cells[pl["id"]] = {"mode": "file", "file": master, "size": msize} if master else {"mode": "missing"}
+                continue
+            found = next((f for f in outs if f != master and _ratio_ok(img_size(f), pl["ratio"])), None) or \
+                (master if _ratio_ok(msize, pl["ratio"]) else None)
+            if found and not (o and o.get("mode") == "crop"):
+                cells[pl["id"]] = {"mode": "file", "file": found, "size": img_size(found), "detected": True}
+            elif master:
+                crop = (o or {}).get("crop") or default_crop(msize, pl["ratio"])
+                cells[pl["id"]] = {"mode": "crop", "file": master, "size": msize, "crop": crop,
+                                   "adjusted": bool(o and o.get("crop"))}
+            else:
+                cells[pl["id"]] = {"mode": "missing"}
+        rows.append({"id": p["id"], "stem": p["stem"], "shoot": p["shoot"], "state": state, "master": master,
+                     "msize": msize, "cells": cells})
+    return rows
+
+
+def rel(path):
+    return os.path.relpath(path, ROOT) if path else None
+
+
+def versions_payload(name, set_id):
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+    s = _find_set(proj, set_id)
+    if not s:
+        raise KeyError("Set not found")
+    rows = set_versions(proj, s)
+    for r in rows:
+        r["master"] = rel(r["master"])
+        for c in r["cells"].values():
+            if c.get("file"):
+                c["file"] = rel(c["file"])
+    return {"rows": rows, "platforms": PLATFORMS, "set": s, "magick": bool(MAGICK)}
+
+
+def set_version(name, set_id, photo, platform, mode, crop=None, file=None):
+    if platform not in PLAT:
+        raise ValueError("unknown platform")
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+        s = _find_set(proj, set_id)
+        if not s:
+            raise KeyError("Set not found")
+        v = s.setdefault("versions", {}).setdefault(photo, {})
+        if mode == "auto":
+            v.pop(platform, None)
+        elif mode == "crop":
+            c = [min(1.0, max(0.0, float(x))) for x in (crop or [])][:4]
+            if len(c) != 4 or c[2] <= 0 or c[3] <= 0:
+                raise ValueError("bad crop")
+            r = PLAT[platform]["ratio"]
+            ph = next((x for x in s["photos"] if x["id"] == photo), None)
+            master = photo_edit_state(ph["stem"], edit_index())[1] if ph else None
+            size = img_size(master) if master else None
+            if r and size:  # keep the platform's exact ratio and stay inside the picture
+                W, H = size
+                want = r[0] / r[1]
+                c[2] = min(c[2], 1.0)
+                c[3] = c[2] * W / want / H
+                if c[3] > 1:
+                    c[3] = 1.0
+                    c[2] = H * want / W
+                c[0] = min(max(c[0], 0), 1 - c[2])
+                c[1] = min(max(c[1], 0), 1 - c[3])
+            v[platform] = {"mode": "crop", "crop": [round(x, 5) for x in c]}
+        elif mode == "file":
+            if not file or not os.path.isfile(file):
+                raise ValueError("file not found")
+            v[platform] = {"mode": "file", "file": file}
+        else:
+            raise ValueError("unknown mode")
+        save_projects(pr)
+    return versions_payload(name, set_id)
+
+
+def choose_file(default_dir):
+    """macOS file picker (runs on this Mac). Returns a POSIX path or None."""
+    script = ('on run argv\nset f to choose file with prompt "选择这个平台要用的成图（你自己裁好的版本）" '
+              'default location (POSIX file (item 1 of argv))\nreturn POSIX path of f\nend run')
+    try:
+        r = subprocess.run(["osascript", "-e", script, default_dir], capture_output=True, text=True, timeout=600)
+        return r.stdout.strip() or None
+    except Exception:
+        return None
+
+
+def render_version(src, out, crop=None, size=None):
+    """Full-resolution JPEG 97, 4:4:4, ICC profile kept."""
+    tmp = out + ".part.jpg"
+    if MAGICK:
+        cmd = [MAGICK, src, "-auto-orient"]
+        if crop and size:
+            W, H = size
+            x, y, w, h = crop
+            cmd += ["-crop", "%dx%d+%d+%d" % (round(w * W), round(h * H), round(x * W), round(y * H)), "+repage"]
+        cmd += ["-quality", "97", "-sampling-factor", "4:4:4", tmp]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            raise RuntimeError("ImageMagick: " + r.stderr[-300:])
+    else:  # fallback: sips (lower quality: 4:2:0)
+        args = ["-s", "format", "jpeg", "-s", "formatOptions", "97"]
+        if crop and size:
+            W, H = size
+            x, y, w, h = crop
+            args += ["-c", str(round(h * H)), str(round(w * W)), "--cropOffset", str(round(y * H)), str(round(x * W))]
+        if not sips(src, tmp, args):
+            raise RuntimeError("sips failed")
+    os.replace(tmp, out)
+
+
+def _post_prefix(pname, post_no):
+    m = re.match(r"^(.*?)(\d+)$", pname)
+    if post_no:
+        return "%s%s-%s" % (m.group(1), post_no, m.group(2)) if m else "%s-%s" % (pname, post_no)
+    return pname
+
+
+def export_set(name, set_id, platforms, post_no=""):
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+    s = _find_set(proj, set_id)
+    if not s:
+        raise KeyError("Set not found")
+    platforms = [p for p in platforms if p in PLAT] or ["xhs", "ig"]
+    rows = set_versions(proj, s)
+    prefix = _post_prefix(pname, str(post_no).strip())
+    title = (s.get("title") or s.get("theme") or "").replace("/", "-").strip()[:40]
+    folder = os.path.join(DISTRIBUTE, ("%s %s" % (prefix, title)).strip() if post_no else
+                          ("%s %s %s" % (time.strftime("%Y%m%d"), prefix, title)).strip())
+    done, missing = [], []
+    renders = {k: v for k, v in (s.get("renders") or {}).items() if v and os.path.exists(v)}
+    for pl in platforms:
+        d = os.path.join(folder, PLAT[pl]["name"])
+        os.makedirs(d, exist_ok=True)
+        if pl == "xhs":
+            for kind, fn in (("cover_3x4", "cover_3x4"), ("cover_9x16", "cover_9x16")):
+                if kind in renders:
+                    out = os.path.join(d, "%s_%s.jpg" % (prefix, fn))
+                    png_to_jpeg(renders[kind], out)
+                    done.append(out)
+        tag = PLAT[pl]["label"].replace(":", "x") if PLAT[pl]["ratio"] else "orig"
+        for i, r in enumerate(rows, 1):
+            c = r["cells"][pl]
+            if c["mode"] == "missing":
+                missing.append("%s %s" % (PLAT[pl]["name"], r["stem"]))
+                continue
+            out = os.path.join(d, "%s_%02d_%s.jpg" % (prefix, i, tag))
+            render_version(c["file"], out, c.get("crop") if c["mode"] == "crop" else None, c.get("size"))
+            done.append(out)
+        if pl == "xhs" and "info_3x4" in renders:
+            out = os.path.join(d, "%s_info_card_3x4.jpg" % prefix)
+            png_to_jpeg(renders["info_3x4"], out)
+            done.append(out)
+        if pl == "xhs" and (s.get("caption") or s.get("title")):
+            with open(os.path.join(d, "%s_caption.txt" % prefix), "w", encoding="utf-8") as f:
+                f.write("%s\n\n%s\n\n%s\n" % (s.get("title", ""), s.get("caption", ""), " ".join(s.get("tags") or [])))
+    with PROJ_LOCK:
+        pr = load_projects()
+        x = _find_set(pr[pname], set_id)
+        if x:
+            x.setdefault("exports", []).append({"time": time.time(), "folder": folder, "platforms": platforms,
+                                                "post_no": str(post_no)})
+            if post_no:
+                x["post_no"] = str(post_no)
+            save_projects(pr)
+    if sys.platform == "darwin" and done:
+        subprocess.Popen(["open", folder])
+    return {"folder": rel(folder), "files": len(done), "missing": missing}
+
+
+def file_thumb(relpath, px=700):
+    """Small JPEG of a file inside the PhotoWorkflow folder (for the 成图 table)."""
+    p = os.path.realpath(os.path.join(ROOT, relpath))
+    if not p.startswith(os.path.realpath(ROOT) + os.sep) or not os.path.isfile(p):
+        raise KeyError("not found")
+    cp = cache_path(p, "fthumb%d" % px)
+    if os.path.exists(cp) or sips(p, cp, ["-s", "format", "jpeg", "-s", "formatOptions", "82", "-Z", str(px)]):
+        with open(cp, "rb") as f:
+            return f.read()
+    raise KeyError("can't make a thumbnail")
+
+
+
+
+# ---------------------------------------------------------------- covers & info cards (per-project templates)
+# The template is a design spec (JSON) – the browser draws it on a canvas at full resolution (same code for
+# preview and final), uploads a PNG, and PhotoFlow turns it into JPEG 97 / 4:4:4 / sRGB ICC on export.
+SERIF = '"Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "Hiragino Mincho ProN", serif'
+TEMPLATE_SHONAN = {
+    "base_width": 1242,
+    "font_family": SERIF,
+    "cover": {
+        "enabled": True,
+        "frame": [9, 16],                       # cover is first made 9:16 (full height)
+        "xhs": {"ratio": [3, 4], "top": 0.075},  # 小红书 3:4 = cut from the 9:16, starting 7.5% from the top
+        "color": "#ffffff",
+        "shadow": {"color": "rgba(10,30,60,0.59)", "blur": 8, "dy": 3},
+        "layers": [
+            {"text": "湘南 {no}/101", "weight": 700, "size": 150, "y": 250},
+            {"text": "{subtitle}", "weight": 300, "size": 64, "y": 450},
+        ],
+    },
+    "info": {
+        "enabled": True,
+        "ratio": [3, 4],
+        "background": {"blur": 60, "blur_ref_width": 1932, "brightness": 0.45, "overlay": "rgba(14,18,40,0.47)"},
+        "scale": 0.83, "left": 110, "top": 150,
+        "color": "#ffffff", "dim": "rgba(255,255,255,0.745)", "accent": "rgb(244,170,120)",
+        "header": {"text": "湘南 {no}/101", "weight": 300, "size": 40},
+        "title": {"text": "{card_title}", "weight": 700, "size": 76, "gap": 75},
+        "divider_gap": 150, "body_gap": 60,
+        "label": {"weight": 700, "size": 46}, "body": {"weight": 400, "size": 40, "line": 1.55}, "section_gap": 52,
+        "sections": ["机位", "时间", "交通", "器材"],
+        "footer": {"lines": ["住在湘南，用101篇记录这片海", "Living in Live"], "from_bottom": 150, "size": 36},
+    },
+}
+TEMPLATE_GENERIC = json.loads(json.dumps(TEMPLATE_SHONAN))
+TEMPLATE_GENERIC["cover"]["layers"] = [{"text": "{subtitle}", "weight": 600, "size": 96, "y": 300}]
+TEMPLATE_GENERIC["info"]["header"]["text"] = "{project} {no}"
+TEMPLATE_GENERIC["info"]["footer"]["lines"] = ["{project}"]
+
+
+def project_template(pname, proj):
+    t = proj.get("template")
+    if not t:
+        t = json.loads(json.dumps(TEMPLATE_SHONAN if "湘南" in pname else TEMPLATE_GENERIC))
+    return t
+
+
+# ---- EXIF for the 器材 section (pure Python, ARW / JPEG / DNG)
+_EXIF = {}
+
+
+def exif_info(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    ck = (path, st.st_mtime)
+    if ck in _EXIF:
+        return _EXIF[ck]
+    out = {}
+    try:
+        with open(path, "rb") as f:
+            b = f.read(1024 * 1024)
+        base = 0
+        if b[:2] == b"\xff\xd8":
+            i = b.find(b"Exif\0\0")
+            base = i + 6 if i > 0 else -1
+        if base >= 0 and b[base:base + 2] in (b"II", b"MM"):
+            e = "<" if b[base:base + 2] == b"II" else ">"
+            u16 = lambda o: struct.unpack(e + "H", b[base + o:base + o + 2])[0]
+            u32 = lambda o: struct.unpack(e + "I", b[base + o:base + o + 4])[0]
+
+            def entries(ifd):
+                n = u16(ifd)
+                for k in range(n):
+                    p = ifd + 2 + k * 12
+                    yield u16(p), u16(p + 2), u32(p + 4), p + 8
+
+            def val(typ, cnt, vp):
+                if typ == 2:
+                    off = vp if cnt <= 4 else u32(vp)
+                    return b[base + off:base + off + cnt].split(b"\0")[0].decode("utf-8", "ignore").strip()
+                if typ == 3:
+                    return u16(vp)
+                if typ == 4:
+                    return u32(vp)
+                if typ in (5, 10):
+                    off = u32(vp)
+                    num, den = struct.unpack(e + ("II" if typ == 5 else "ii"), b[base + off:base + off + 8])
+                    return num / den if den else 0
+                return None
+            want = {0x010F: "make", 0x0110: "model", 0xA434: "lens", 0x920A: "focal", 0x829D: "fnumber",
+                    0x829A: "exposure", 0x8827: "iso", 0x9003: "taken"}
+            exif_ifd = None
+            for tag, typ, cnt, vp in entries(u32(4)):
+                if tag == 0x8769:
+                    exif_ifd = u32(vp)
+                elif tag in want:
+                    out[want[tag]] = val(typ, cnt, vp)
+            if exif_ifd:
+                for tag, typ, cnt, vp in entries(exif_ifd):
+                    if tag in want:
+                        out[want[tag]] = val(typ, cnt, vp)
+    except Exception:
+        pass
+    _EXIF[ck] = out
+    return out
+
+
+def _camera_name(x):
+    m = (x.get("model") or "").strip()
+    names = {"ILCE-7RM4": "Sony A7R4", "ILCE-7RM4A": "Sony A7R4", "ILCE-7M4": "Sony A7 IV", "ILCE-7CM2": "Sony A7C II",
+             "ILCE-7RM5": "Sony A7R5", "ILCE-7M3": "Sony A7 III", "DSC-RX100M5": "Sony RX100 V",
+             "DSC-RX100M5A": "Sony RX100 VA", "DSC-RX100M6": "Sony RX100 VI", "DSC-RX100M7": "Sony RX100 VII"}
+    return names.get(m, m)
+
+
+def gear_text(rows_or_photos):
+    """器材 section from EXIF only (nothing invented): camera + lens, then per-photo settings."""
+    lines, bodies, lenses = [], set(), set()
+    marks = "①②③④⑤⑥⑦⑧⑨"
+    for i, p in enumerate(rows_or_photos):
+        src = None
+        imgs = list_images(os.path.join(IMPORT, p["shoot"])).get(p["stem"]) or []
+        if imgs:
+            raw = next((f for f in imgs if os.path.splitext(f)[1].lower() in RAW_EXT), imgs[0])
+            src = os.path.join(IMPORT, p["shoot"], raw)
+        x = exif_info(src) if src else {}
+        if not x:
+            continue
+        if _camera_name(x):
+            bodies.add(_camera_name(x))
+        if x.get("lens"):
+            lenses.add(x["lens"])
+        bits = []
+        if x.get("focal"):
+            bits.append("%dmm" % round(x["focal"]))
+        if x.get("fnumber"):
+            bits.append("f/%g" % round(x["fnumber"], 1))
+        if x.get("exposure"):
+            ex = x["exposure"]
+            bits.append(("1/%ds" % round(1 / ex)) if 0 < ex < 1 else ("%gs" % ex))
+        if x.get("iso"):
+            bits.append("ISO %d" % x["iso"])
+        if bits:
+            lines.append("%s %s" % (marks[i] if i < len(marks) else str(i + 1), " · ".join(bits)))
+    head = " + ".join(filter(None, [" / ".join(sorted(bodies)), " / ".join(sorted(lenses))]))
+    return "\n".join(filter(None, [head] + lines))
+
+
+def card_content(name, set_id):
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+    s = _find_set(proj, set_id)
+    if not s:
+        raise KeyError("Set not found")
+    c = dict(s.get("card") or {})
+    c.setdefault("no", s.get("post_no", ""))
+    c.setdefault("subtitle", "")
+    c.setdefault("card_title", "")
+    c.setdefault("cover_photo", s["photos"][0]["id"] if s["photos"] else "")
+    secs = dict(c.get("sections") or {})
+    t = project_template(pname, proj)
+    for k in t["info"]["sections"]:
+        secs.setdefault(k, "")
+    if not secs.get("器材"):
+        secs["器材"] = gear_text(s["photos"])
+    c["sections"] = secs
+    return {"content": c, "template": t, "project": pname, "set_title": s.get("title", ""), "set_theme": s.get("theme", ""),
+            "renders": {k: bool(v and os.path.exists(v)) for k, v in (s.get("renders") or {}).items()}}
+
+
+def save_card(name, set_id, content=None, template=None):
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+        s = _find_set(proj, set_id)
+        if not s:
+            raise KeyError("Set not found")
+        if content is not None:
+            keep = {k: content.get(k) for k in ("no", "subtitle", "card_title", "cover_photo")}
+            keep["sections"] = {str(k): str(v)[:2000] for k, v in (content.get("sections") or {}).items()}
+            s["card"] = keep
+            if keep.get("no"):
+                s["post_no"] = str(keep["no"])
+            s.pop("renders", None)  # content changed → old renders are stale
+        if template is not None:
+            cur = project_template(pname, proj)
+            if template != cur:
+                proj.setdefault("template_history", []).append({"time": time.time(), "template": cur,
+                                                                "note": "cover / info card switched on or off"})
+                proj["template_history"] = proj["template_history"][-50:]
+                proj["template"] = template
+        save_projects(pr)
+    return card_content(name, set_id)
+
+
+RENDER_KINDS = {"cover_9x16", "cover_3x4", "info_3x4"}
+
+
+def save_render(name, set_id, kind, data):
+    if kind not in RENDER_KINDS:
+        raise ValueError("bad kind")
+    if data[:8] != b"\x89PNG\r\n\x1a\n" or len(data) > 400 << 20:
+        raise ValueError("not a PNG")
+    d = os.path.join(CACHE, "renders", re.sub(r"[^A-Za-z0-9_-]", "_", set_id))
+    os.makedirs(d, exist_ok=True)
+    out = os.path.join(d, kind + ".png")
+    atomic_write(out, data)
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+        s = _find_set(proj, set_id)
+        if not s:
+            raise KeyError("Set not found")
+        s.setdefault("renders", {})[kind] = out
+        save_projects(pr)
+    return {"ok": True}
+
+
+SRGB_ICC = "/System/Library/ColorSync/Profiles/sRGB Profile.icc"
+
+
+def png_to_jpeg(src, out):
+    tmp = out + ".part.jpg"
+    if MAGICK:
+        cmd = [MAGICK, src, "-alpha", "off"]
+        if os.path.exists(SRGB_ICC):
+            cmd += ["-profile", SRGB_ICC]
+        cmd += ["-quality", "97", "-sampling-factor", "4:4:4", tmp]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            raise RuntimeError("ImageMagick: " + r.stderr[-300:])
+    elif not sips(src, tmp, ["-s", "format", "jpeg", "-s", "formatOptions", "97"]):
+        raise RuntimeError("sips failed")
+    os.replace(tmp, out)
+
+
+def full_file(relpath):
+    p = os.path.realpath(os.path.join(ROOT, relpath))
+    if not p.startswith(os.path.realpath(ROOT) + os.sep) or not os.path.isfile(p):
+        raise KeyError("not found")
+    with open(p, "rb") as f:
+        return f.read()
+
+
+
+
+# ---------------------------------------------------------------- 🎨 template chat
+TEMPLATE_MODEL = os.environ.get("PHOTOFLOW_TEMPLATE_MODEL", "sonnet")
+TEMPLATE_SCHEMA = """Template JSON (all sizes/positions are px on a canvas {base_width} px wide; the app scales them to the real photo):
+- base_width: number. font_family: CSS font-family list (fonts installed on macOS; Noto Serif CJK SC may be missing → keep fallbacks).
+- cover: the text cover, made from one photo.
+  - enabled: bool. frame: [w,h] ratio the cover is first cut to (e.g. [9,16]).
+  - xhs: {ratio:[3,4], top: 0–0.3} – the 小红书 3:4 cover is cut from the frame starting at `top` × frame height.
+  - color: default text colour. shadow: {color: css rgba, blur: px, dy: px}.
+  - overlay (optional): {color: css rgba, from: 0–1, to: 0–1} – a gradient band (from `color` at `from` to transparent at `to`, fractions of the height) to make text readable. Omit for none.
+  - layers: list of text layers, each {text, weight: 100–900, size: px, y: px (top of the text, measured on the frame),
+    x (optional, px; default = centre), align: "center"|"left"|"right" (default center), color (optional),
+    opacity (optional 0–1), letter_spacing (optional px), font (optional CSS family list)}.
+- info: the last image, an info card on a blurred version of the cover photo.
+  - enabled: bool. ratio: [3,4]. background: {blur: px at blur_ref_width, blur_ref_width, brightness: 0–1, overlay: css rgba}.
+  - scale: overall text scale (0.5–1.2). left, top: margins in px. color, dim (secondary text), accent (highlight) – css colours.
+  - header: {text, weight, size}. title: {text, weight, size, gap: px below header}. divider_gap, body_gap: px.
+  - label: {weight, size} (section names). body: {weight, size, line: line-height factor}. section_gap: px.
+  - sections: list of section names shown in order (the photographer fills them per post; lines starting with ! use accent).
+  - footer: {lines: [text…], from_bottom: px, size: px}.
+Text may use variables: {no} post number, {subtitle}, {card_title}, {project}, {title} set title, {theme}."""
+
+TEMPLATE_PROMPT = """You are the design assistant of a photo app. You edit the JSON template used to draw a photographer's
+小红书 cover image and info card. The app renders it on an HTML canvas, so stick to the schema.
+
+Project: {project} – {brief}
+
+{schema}
+
+Current template:
+```json
+{template}
+```
+
+Conversation so far:
+{history}
+
+The photographer now says: {message}
+
+Change only what they ask for (keep everything else exactly as it is). If something can't be done with this schema,
+say so in your reply and do the closest thing. Reply in Chinese, briefly. Return ONLY JSON:
+{{"reply": "<1–3 sentences: what you changed>", "template": <the full updated template>}}"""
+
+
+def _merge(base, new):
+    """Deep-merge the AI's template onto the current one, so missing keys keep their values."""
+    if not isinstance(new, dict):
+        return new if new is not None else base
+    out = dict(base) if isinstance(base, dict) else {}
+    for k, v in new.items():
+        out[k] = _merge(out.get(k), v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def _check_template(t):
+    if not isinstance(t, dict) or not isinstance(t.get("cover"), dict) or not isinstance(t.get("info"), dict):
+        raise ValueError("template must have cover and info")
+    if not isinstance(t["cover"].get("layers"), list):
+        raise ValueError("cover.layers must be a list")
+    for L in t["cover"]["layers"]:
+        if not isinstance(L, dict) or "text" not in L:
+            raise ValueError("each cover layer needs text")
+        L["size"] = max(8, min(600, float(L.get("size", 64))))
+    t["base_width"] = max(300, min(4000, float(t.get("base_width", 1242))))
+    if not isinstance(t["info"].get("sections"), list):
+        t["info"]["sections"] = ["机位", "时间", "交通", "器材"]
+    return t
+
+
+def template_payload(name):
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+    hist = [{"i": i, "time": h["time"], "note": h.get("note", "")} for i, h in enumerate(proj.get("template_history", []))
+            if h.get("template")]
+    # a set with at least one finished photo, for the live preview
+    idx = edit_index()
+    sample = None
+    for s in proj["suggestions"]:
+        if s.get("trashed"):
+            continue
+        if any(photo_edit_state(p["stem"], idx)[1] for p in s["photos"]):
+            sample = s["id"]
+            if s.get("status") in ("ready", "queued"):
+                break
+    return {"template": project_template(pname, proj), "custom": bool(proj.get("template")),
+            "history": hist[::-1][:30], "chat": proj.get("template_chat", [])[-40:], "sample": sample,
+            "project": pname}
+
+
+def set_template(name, template=None, restore=None, reset=False, note=""):
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+        cur = project_template(pname, proj)
+        if reset:
+            new = json.loads(json.dumps(TEMPLATE_SHONAN if "湘南" in pname else TEMPLATE_GENERIC))
+            note = note or "reset to default"
+        elif restore is not None:
+            h = proj.get("template_history", [])
+            new = json.loads(json.dumps(h[int(restore)]["template"]))
+            note = note or "restored an earlier version"
+        else:
+            new = _check_template(_merge(cur, template))
+        if new != cur:
+            proj.setdefault("template_history", []).append({"time": time.time(), "template": cur, "note": note})
+            proj["template_history"] = proj["template_history"][-50:]
+            proj["template"] = new
+        save_projects(pr)
+    return template_payload(name)
+
+
+def ai_template(name, message):
+    if AI["running"]:
+        raise ValueError("AI is already working")
+    message = str(message or "").strip()[:2000]
+    if not message:
+        raise ValueError("Say what to change")
+    AI.update(running=True, step="🎨 Updating the template…", done=0, total=1, error=None, project=name, cost=0.0,
+              mode="template", set=None, job=time.time())
+
+    def run():
+        run_dir = os.path.join(CACHE, "ai", "tpl%d" % int(time.time()))
+        try:
+            os.makedirs(run_dir, exist_ok=True)
+            with PROJ_LOCK:
+                pr = load_projects()
+                pname, proj = get_project(pr, name)
+                proj.setdefault("template_chat", []).append({"role": "you", "text": message, "time": time.time()})
+                save_projects(pr)
+            cur = project_template(pname, proj)
+            hist = "\n".join("%s: %s" % ("Photographer" if m["role"] == "you" else "Assistant", m["text"])
+                             for m in proj.get("template_chat", [])[-12:-1]) or "(none)"
+            prompt = TEMPLATE_PROMPT.format(project=pname, brief=proj.get("brief", ""),
+                                            schema=TEMPLATE_SCHEMA.replace("{base_width}", str(int(cur.get("base_width", 1242)))),
+                                            template=json.dumps(cur, ensure_ascii=False, indent=1),
+                                            history=hist, message=message)
+            res, cost = claude_json(prompt, run_dir, model=TEMPLATE_MODEL, effort="low")
+            AI["cost"] += cost or 0
+            reply = str(res.get("reply") or "已更新。")
+            if isinstance(res.get("template"), dict):
+                set_template(name, template=res["template"], note=message[:80])
+            with PROJ_LOCK:
+                pr = load_projects()
+                p2 = pr[pname]
+                p2.setdefault("template_chat", []).append({"role": "ai", "text": reply, "time": time.time(),
+                                                           "cost": round(AI["cost"], 4)})
+                p2["template_chat"] = p2["template_chat"][-80:]
+                p2.setdefault("runs", []).append({"time": time.time(), "mode": "template", "scored": 0,
+                                                  "cost": round(AI["cost"], 4)})
+                save_projects(pr)
+            AI.update(done=1, step="🎨 Template updated")
+        except Exception as e:
+            AI["error"] = str(e)
+            AI["step"] = "Error"
+        finally:
+            AI["running"] = False
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+    threading.Thread(target=run, daemon=True).start()
+    return dict(AI)
+
+
+# ---------------------------------------------------------------- server
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, body, ctype, code=200, cache=False):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "private, max-age=3600" if cache else "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def json(self, obj, code=200):
+        self.send(json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", code)
+
+    def send_range(self, path, ctype, head=False):
+        """Stream a (possibly multi-GB) file with HTTP Range support so <video> can seek."""
+        size = os.path.getsize(path)
+        start, end, code = 0, size - 1, 200
+        m = re.match(r"bytes=(\d*)-(\d*)", (self.headers.get("Range") or "").strip())
+        if m and (m.group(1) or m.group(2)):
+            a, b = m.groups()
+            if a == "":
+                start = max(0, size - int(b))
+            else:
+                start = int(a)
+                if b:
+                    end = min(int(b), size - 1)
+            if start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % size)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            code = 206
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Cache-Control", "no-store")
+        if code == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        self.end_headers()
+        if head:
+            return
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            while left > 0:
+                chunk = f.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
+    def do_HEAD(self):
+        u = urllib.parse.urlparse(self.path)
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+        try:
+            if u.path == "/video":
+                src = video_path(resolve_shoot(q.get("shoot", "")), q.get("stem", ""))
+                if src:
+                    return self.send_range(src, VID_TYPES.get(os.path.splitext(src)[1].lower(), "video/mp4"), head=True)
+            self.send_response(404)
+            self.end_headers()
+        except Exception:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+        try:
+            if u.path == "/":
+                self.send(HTML.encode("utf-8"), "text/html; charset=utf-8")
+            elif u.path == "/api/shoots":
+                ctx, st = scan(), load_state()
+                rows = [summary(ctx, s, st) for s in ctx["shoots"]]
+                rows.sort(key=lambda r: (r["date"], r["name"]), reverse=True)
+                self.json({"root": ROOT, "shoots": rows})
+            elif u.path == "/api/shoot":
+                self.json(shoot_detail(q.get("name", "")))
+            elif u.path == "/api/apps":
+                self.json({"apps": detect_apps()})
+            elif u.path == "/api/files":
+                shoot = resolve_shoot(q.get("shoot", ""))
+                f = photo_files(shoot, q.get("stem", ""))
+                self.json({k: (os.path.relpath(v, ROOT) if v else None) for k, v in f.items()})
+            elif u.path == "/api/history":
+                self.json(photo_history(q.get("shoot", ""), q.get("stem", "")))
+            elif u.path == "/api/projects":
+                with PROJ_LOCK:
+                    pr = load_projects()
+                self.json({"projects": [{"name": k, "posted": len(v["posted"]), "ideas": len(
+                    [x for x in v["suggestions"] if not x.get("trashed")])} for k, v in pr.items()]})
+            elif u.path == "/api/project":
+                self.json(project_summary(q.get("name", "")))
+            elif u.path == "/api/photo-projects":
+                self.json({"projects": photo_projects(q.get("shoot", ""), q.get("stem", ""))})
+            elif u.path == "/api/ai":
+                self.json(AI)
+            elif u.path == "/api/card":
+                self.json(dict(CARD, cards=[os.path.basename(c) for c in find_cards()]))
+            elif u.path == "/api/job":
+                job = JOBS.get(q.get("id", ""))
+                self.json(job or {"error": "no job"}, 200 if job else 404)
+            elif u.path == "/api/template":
+                self.json(template_payload(q.get("name", "")))
+            elif u.path == "/api/cardinfo":
+                self.json(card_content(q.get("name", ""), q.get("set", "")))
+            elif u.path == "/ffull":
+                f = q.get("f", "")
+                ext = os.path.splitext(f)[1].lower()
+                self.send(full_file(f), {".png": "image/png", ".tif": "image/tiff", ".tiff": "image/tiff",
+                                         ".heic": "image/heic"}.get(ext, "image/jpeg"), cache=True)
+            elif u.path == "/api/versions":
+                self.json(versions_payload(q.get("name", ""), q.get("set", "")))
+            elif u.path == "/fimg":
+                self.send(file_thumb(q.get("f", ""), max(100, min(2000, int(q.get("px", 700))))), "image/jpeg", cache=True)
+            elif u.path == "/img":
+                shoot, stem = resolve_shoot(q.get("shoot", "")), q.get("stem", "")
+                path, data = image_for(shoot, stem, q.get("size", "preview"))
+                if data is None and path:
+                    with open(path, "rb") as f:
+                        data = f.read()
+                if data is None:
+                    return self.json({"error": "not found"}, 404)
+                ext = os.path.splitext(path or "x.jpg")[1].lower()
+                ctype = {".png": "image/png", ".heic": "image/heic", ".heif": "image/heif",
+                         ".tif": "image/tiff", ".tiff": "image/tiff"}.get(ext, "image/jpeg")
+                self.send(data, ctype, cache=True)
+            elif u.path == "/video":
+                src = video_path(resolve_shoot(q.get("shoot", "")), q.get("stem", ""))
+                if not src:
+                    return self.json({"error": "not found"}, 404)
+                self.send_range(src, VID_TYPES.get(os.path.splitext(src)[1].lower(), "video/mp4"))
+            elif u.path == "/vimg":
+                src = video_path(resolve_shoot(q.get("shoot", "")), q.get("stem", ""))
+                kind = q.get("kind", "poster")
+                cp = cache_path(src, "v" + kind) if src and kind in ("poster", "strip") else None
+                if not cp or not os.path.exists(cp):
+                    return self.json({"error": "not generated yet"}, 404)
+                with open(cp, "rb") as f:
+                    self.send(f.read(), "image/jpeg", cache=True)
+            else:
+                self.json({"error": "not found"}, 404)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except KeyError as e:
+            self.json({"error": str(e).strip("'\"")}, 404)
+        except Exception as e:
+            self.json({"error": str(e)}, 500)
+
+    def do_POST(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            pu = urllib.parse.urlparse(self.path)
+            if pu.path == "/api/render-upload":
+                qq = {k: v[0] for k, v in urllib.parse.parse_qs(pu.query).items()}
+                return self.json(save_render(qq.get("name", ""), qq.get("set", ""), qq.get("kind", ""), self.rfile.read(n)))
+            body = json.loads(self.rfile.read(n) or b"{}")
+            u = urllib.parse.urlparse(self.path).path
+            shoot = body.get("shoot", "")
+            if u in ("/api/mark", "/api/shootflag", "/api/boxes", "/api/vcache"):
+                shoot = resolve_shoot(shoot)
+            if u == "/api/vcache":
+                save_video_cache(shoot, body.get("stem", ""), body.get("kind", ""), body.get("data", ""), body.get("sum"))
+                self.json({"ok": True})
+            elif u == "/api/mark":
+                do_mark(shoot, body.get("stems", []), body.get("action", "clear"))
+                self.json({"ok": True})
+            elif u == "/api/boxes":
+                stem = body.get("stem", "")
+                clean = []
+                for b in body.get("boxes", [])[:20]:
+                    v = [min(1.0, max(0.0, float(x))) for x in b[:4]]
+                    if len(v) == 4 and v[2] > 0 and v[3] > 0:
+                        clean.append([round(x, 4) for x in v])
+                with LOCK:
+                    st = load_state()
+                    bx = shoot_state(st, shoot)["boxes"]
+                    if clean:
+                        bx[stem] = clean
+                    else:
+                        bx.pop(stem, None)
+                    save_state(st)
+                self.json({"ok": True, "boxes": clean})
+            elif u == "/api/shootflag":
+                with LOCK:
+                    st = load_state()
+                    shoot_state(st, shoot)["done"] = bool(body.get("done"))
+                    save_state(st)
+                self.json({"ok": True})
+            elif u == "/api/project":
+                self.json(project_update(body.get("name", ""), body))
+            elif u == "/api/project-new":
+                self.json(create_project(body.get("name", ""), body.get("keywords", [])))
+            elif u == "/api/template-chat":
+                self.json(ai_template(body.get("name", ""), body.get("message", "")))
+            elif u == "/api/template-set":
+                self.json(set_template(body.get("name", ""), body.get("template"), body.get("restore"),
+                                       bool(body.get("reset"))))
+            elif u == "/api/card-save":
+                self.json(save_card(body.get("name", ""), body.get("set", ""), body.get("content"), body.get("template")))
+            elif u == "/api/version":
+                self.json(set_version(body.get("name", ""), body.get("set", ""), body.get("photo", ""),
+                                      body.get("platform", ""), body.get("mode", ""), body.get("crop")))
+            elif u == "/api/version-choose":
+                f = choose_file(os.path.join(ROOT, "03_Export"))
+                if not f:
+                    return self.json({"error": "No file chosen"}, 400)
+                self.json(set_version(body.get("name", ""), body.get("set", ""), body.get("photo", ""),
+                                      body.get("platform", ""), "file", file=f))
+            elif u == "/api/export-set":
+                self.json(export_set(body.get("name", ""), body.get("set", ""), body.get("platforms") or [],
+                                     body.get("post_no", "")))
+            elif u == "/api/open-folder":
+                d = os.path.realpath(os.path.join(ROOT, body.get("folder", "")))
+                if not d.startswith(os.path.realpath(ROOT) + os.sep) or not os.path.isdir(d):
+                    raise KeyError("Folder not found")
+                subprocess.Popen(["open", d])
+                self.json({"ok": True})
+            elif u == "/api/set-edit":
+                self.json(set_edit(body.get("name", ""), body.get("set", ""), body.get("op", ""),
+                                   body.get("photo"), body.get("n")))
+            elif u == "/api/ai-fill":
+                self.json(ai_fill(body.get("name", ""), body.get("set", ""), str(body.get("idea", ""))[:500]))
+            elif u == "/api/set-candidates":
+                self.json({"photos": set_candidates(body.get("name", ""), body.get("set", ""))})
+            elif u == "/api/roll":
+                self.json(local_roll(body.get("name", ""), max(1, min(60, int(body.get("n", 10)))),
+                                     "top" if body.get("where") == "top" else "bottom"))
+            elif u == "/api/ai-caption":
+                self.json(ai_caption(body.get("name", ""), body.get("set", ""), str(body.get("post_no", "")).strip()[:10]))
+            elif u == "/api/ai-suggest":
+                self.json(ai_suggest(body.get("name", ""), int(body.get("k", 3)),
+                                     "analyze" if body.get("mode") == "analyze" else "suggest"))
+            elif u == "/api/card-import":
+                if CARD["running"]:
+                    return self.json({"error": "An import is already running"}, 409)
+                threading.Thread(target=import_cards, daemon=True).start()
+                self.json({"ok": True})
+            elif u == "/api/copy":
+                self.json(start_copy(shoot))
+            elif u == "/api/open":
+                self.json(open_photo(shoot, body.get("stem", ""), body.get("app", "default"), body.get("which", "auto")))
+            elif u == "/api/reveal":
+                self.json(reveal(shoot, body.get("which", "import")))
+            else:
+                self.json({"error": "not found"}, 404)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except KeyError as e:
+            self.json({"error": str(e).strip("'\"")}, 404)
+        except Exception as e:
+            self.json({"error": str(e)}, 500)
+
+
+HTML = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>PhotoFlow</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#121212;--panel:#1b1b1b;--panel2:#252525;--line:#2f2f2f;--text:#ececec;--dim:#8d8d8d;
+--pick:#34c759;--rej:#ff5f57;--edit:#ffb340;--exp:#4aa3ff}
+*{box-sizing:border-box}html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--text);font:13px/1.45 -apple-system,BlinkMacSystemFont,"Hiragino Sans","PingFang SC",sans-serif;-webkit-font-smoothing:antialiased;overflow:hidden}
+button{font:inherit;color:var(--text);background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:5px 11px;cursor:pointer;white-space:nowrap}
+button:hover:not(:disabled){border-color:#5a5a5a}
+button:disabled{opacity:.35;cursor:default}
+button.primary{background:var(--pick);border-color:var(--pick);color:#05210e;font-weight:600}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:7px;overflow:hidden}
+.seg button{border:0;border-radius:0;background:transparent;color:var(--dim)}
+.seg button.on{background:var(--panel2);color:var(--text)}
+.dash{height:100vh;overflow:auto}
+.wrap{max-width:1120px;margin:0 auto;padding:28px 24px 80px}
+h1{font-size:21px;margin:0;letter-spacing:-.01em}
+.root{color:var(--dim);font-size:12px;margin-top:2px}
+.totals{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:20px 0 18px}
+.tot{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.tot b{display:block;font-size:24px;font-weight:600;font-variant-numeric:tabular-nums}
+.tot span{color:var(--dim);font-size:12px}
+.rows{margin-top:12px;border-top:1px solid var(--line)}
+.row{display:grid;grid-template-columns:minmax(200px,1.2fr) 2fr 104px 150px;gap:18px;align-items:center;padding:11px 8px;border-bottom:1px solid var(--line);cursor:pointer}
+.row:hover{background:var(--panel)}
+.row .nm{font-weight:600;font-size:14px}
+.sub{color:var(--dim);font-size:12px;font-variant-numeric:tabular-nums}
+.pipe{display:flex;gap:7px;align-items:baseline;color:var(--dim);font-size:12px;font-variant-numeric:tabular-nums;flex-wrap:wrap}
+.pipe b{color:var(--text);font-weight:600;font-size:13px}
+.pipe .ar{color:#555}
+.bar{height:5px;background:var(--panel2);border-radius:3px;overflow:hidden;display:flex;margin-top:7px}
+.bar i{display:block;height:100%}
+.pill{font-size:11px;padding:1px 9px;border-radius:99px;border:1px solid currentColor;justify-self:start;white-space:nowrap}
+.st-cull{color:#a0a0a0}.st-picking{color:var(--pick)}.st-editing{color:var(--edit)}.st-exporting{color:var(--exp)}.st-done{color:#5c5c5c}
+.legend{display:flex;gap:14px;color:var(--dim);font-size:12px;margin-left:auto}
+.legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.bar-row{display:flex;align-items:center;gap:12px}
+.shoot{display:flex;flex-direction:column;height:100vh}
+.top{display:flex;gap:8px;align-items:center;padding:9px 12px;border-bottom:1px solid var(--line);background:var(--panel);flex-wrap:wrap}
+.top .title{font-weight:600;font-size:15px;margin:0 4px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.stats{color:var(--dim);font-variant-numeric:tabular-nums;margin-right:6px}
+.stats b{color:var(--text)}
+.spacer{flex:1}
+.stage{position:relative;flex:1;min-height:0;overflow:hidden;background:#0a0a0a;display:flex;align-items:center;justify-content:center}
+.stage img{position:absolute;left:0;top:0;max-width:none;max-height:none;cursor:zoom-in;user-select:none;-webkit-user-drag:none;image-rendering:auto}
+.stage.zoomed img{cursor:grab}
+.stage.panning img{cursor:grabbing}
+.stage.drawing,.stage.drawing img{cursor:crosshair}
+#ov{position:absolute;left:0;top:0;pointer-events:none}
+.box{position:absolute;border:2px dashed #ffd60a;background:rgba(255,214,10,.07);box-shadow:0 0 0 1px rgba(0,0,0,.5)}
+.box.tmp{border-style:solid}
+.box b{position:absolute;right:-1px;top:-20px;background:#ffd60a;color:#000;font-size:11px;line-height:18px;padding:0 6px;border-radius:4px 4px 0 0;pointer-events:auto;cursor:pointer}
+.b-crop{background:#ffd60a}
+#tl{position:fixed;right:12px;width:300px;max-height:60vh;overflow:auto;background:rgba(27,27,27,.97);border:1px solid var(--line);border-radius:10px;padding:12px 14px;display:none;z-index:5;box-shadow:0 8px 30px rgba(0,0,0,.5)}
+#tl h3{margin:0 0 2px;font-size:13px}
+#tl .ev{display:grid;grid-template-columns:12px 1fr;gap:8px;padding:7px 0;border-top:1px solid var(--line)}
+#tl .dot{width:9px;height:9px;border-radius:50%;margin-top:4px}
+#tl .lbl{font-weight:600}
+#tl .f{color:var(--dim);font-size:11px;word-break:break-all}
+#ctx{position:fixed;z-index:20;min-width:250px;background:rgba(36,36,36,.98);border:1px solid #3a3a3a;border-radius:9px;padding:5px;box-shadow:0 10px 30px rgba(0,0,0,.55);display:none;font-size:13px}
+#ctx .hd{padding:5px 10px 6px;color:var(--dim);font-size:11px;border-bottom:1px solid var(--line);margin-bottom:4px}
+#ctx .it{padding:6px 10px;border-radius:5px;cursor:pointer;display:flex;justify-content:space-between;gap:16px}
+#ctx .it:hover{background:#3478f6}
+#ctx .it .k{color:var(--dim);font-size:11px}
+#ctx .it:hover .k{color:#dfe9ff}
+#ctx .sep{height:1px;background:var(--line);margin:4px 2px}
+.modepill{position:fixed;left:50%;transform:translateX(-50%);background:#ffd60a;color:#000;font-weight:700;font-size:12px;padding:3px 12px;border-radius:99px;pointer-events:none;display:none}
+.hud{position:fixed;left:14px;background:rgba(0,0,0,.65);padding:3px 10px;border-radius:6px;font-variant-numeric:tabular-nums;pointer-events:none}
+.flag{position:fixed;right:16px;font-size:12px;font-weight:700;padding:3px 10px;border-radius:6px;pointer-events:none;letter-spacing:.04em}
+.empty{color:var(--dim);font-size:15px}
+#thumbs.strip{display:flex;gap:5px;overflow-x:auto;overflow-y:hidden;padding:7px;background:var(--panel);border-top:1px solid var(--line);flex:0 0 106px}
+#thumbs.grid{flex:1;min-height:0;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px;padding:12px;align-content:start}
+.th{position:relative;flex:0 0 auto;width:136px;height:90px;background:#000;border:2px solid transparent;border-radius:5px;overflow:hidden;cursor:pointer}
+#thumbs.grid .th{width:auto;height:150px}
+.th img{width:100%;height:100%;object-fit:contain;display:block}
+.th.picked{border-color:var(--pick)}
+.th.rejected{border-color:var(--rej)}
+.th.rejected img{opacity:.28}
+.th.cur{outline:2px solid #fff;outline-offset:1px}
+.th .nm{position:absolute;right:3px;bottom:3px;font-size:10px;color:#ddd;background:rgba(0,0,0,.55);padding:0 4px;border-radius:3px;display:none}
+#thumbs.grid .th .nm{display:block}
+.badges{position:absolute;left:3px;top:3px;display:flex;gap:2px}
+.badges span{font-size:9px;line-height:14px;padding:0 4px;border-radius:3px;font-weight:700;color:#000;letter-spacing:.03em}
+.b-pick{background:var(--pick)}.b-rej{background:var(--rej)}.b-work{background:#e6e6e6}.b-edit{background:var(--edit)}.b-exp{background:var(--exp)}
+.keys{padding:6px 14px;color:var(--dim);font-size:12px;border-top:1px solid var(--line);display:flex;gap:16px;flex-wrap:wrap;background:var(--bg)}
+kbd{background:var(--panel2);border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 5px;font:11px ui-monospace,Menlo,monospace;color:var(--text)}
+.toast{position:fixed;left:50%;bottom:150px;transform:translateX(-50%);background:#f2f2f2;color:#111;padding:8px 16px;border-radius:8px;font-weight:500;opacity:0;transition:opacity .2s;pointer-events:none;z-index:9;max-width:80vw}
+.toast.show{opacity:1}
+#vid{max-width:100%;max-height:100%;display:none;background:#000;outline:none}
+.th .dur{position:absolute;left:3px;bottom:3px;font-size:10px;font-weight:600;color:#fff;background:rgba(0,0,0,.65);padding:0 5px;border-radius:3px;font-variant-numeric:tabular-nums}
+.th.video .nm{max-width:calc(100% - 62px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.th .scrub{position:absolute;inset:0;background-repeat:no-repeat;background-size:800% 100%;background-color:#000;display:none}
+.th.video img{position:relative}
+.th.video .ph{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#555;font-size:22px}
+.b-vid{background:#c58cff}
+#vsum{display:none;gap:14px;align-items:center;padding:6px 12px;background:var(--panel);border-top:1px solid var(--line);flex:0 0 auto}
+#vsum .frames{display:flex;gap:3px;flex:1;min-width:0;height:62px}
+#vsum .frames div{flex:0 1 auto;min-width:0;background-color:#000;background-repeat:no-repeat;background-size:800% 100%;border-radius:3px;cursor:pointer;outline:2px solid transparent;outline-offset:-2px}
+#vsum .frames div.on{outline-color:#fff}
+#vsum .frames .wait{flex:1;display:flex;align-items:center;color:var(--dim);font-size:12px}
+#vsum .chips{display:flex;flex-wrap:wrap;gap:5px;max-width:46%;justify-content:flex-end}
+#vsum .chips span{font-size:11px;padding:1px 8px;border-radius:99px;background:var(--panel2);border:1px solid var(--line);white-space:nowrap;font-variant-numeric:tabular-nums}
+#vsum .chips span.hi{border-color:#c58cff;color:#e3c8ff}
+.projs{display:flex;gap:8px;flex-wrap:wrap;margin:-4px 0 16px}
+h2{font-size:15px;margin:28px 0 8px}
+.prow{display:flex;gap:12px;align-items:center;padding:7px 4px;border-bottom:1px solid var(--line)}
+.prow .nm{font-weight:600;min-width:180px}.prow button{margin-left:auto}
+.pth{display:flex;gap:4px}.pth img{height:44px;border-radius:3px}
+select{font:inherit;color:var(--text);background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:5px 8px}
+.sugs{display:flex;flex-direction:column;gap:14px;margin-top:14px}
+.sug{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;display:grid;grid-template-columns:1.6fr 1fr;gap:16px}
+.simgs{display:flex;gap:8px;min-width:0}
+.simgs figure{margin:0;flex:1;min-width:0}
+.simgs img{width:100%;height:300px;object-fit:cover;border-radius:6px;cursor:pointer;background:#000}
+.simgs figcaption{font-size:12px;margin-top:5px}
+.edit{color:#ffd9a0;margin-top:3px;line-height:1.4}
+.theme{font-size:16px;font-weight:600;margin-bottom:4px}
+.cap{white-space:pre-wrap;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;margin-top:10px;font-size:13px;user-select:text}
+@media (max-width:900px){.sug{grid-template-columns:1fr}}
+#pm{position:fixed;z-index:20;min-width:230px;background:rgba(36,36,36,.98);border:1px solid #3a3a3a;border-radius:9px;padding:5px;box-shadow:0 10px 30px rgba(0,0,0,.55);display:none;font-size:13px}
+#pm .hd{padding:5px 10px 6px;color:var(--dim);font-size:11px;border-bottom:1px solid var(--line);margin-bottom:4px}
+#pm .it{padding:6px 10px;border-radius:5px;cursor:pointer}#pm .it:hover{background:#3478f6}
+#pm .sep{height:1px;background:var(--line);margin:4px 2px}
+.prow a{color:var(--exp);text-decoration:none}.prow a:hover{text-decoration:underline}
+.prow button+button{margin-left:0}
+.sug.roll{border-color:#4a4a2a}
+#lb{position:fixed;inset:0;z-index:30;background:rgba(0,0,0,.94);display:none;flex-direction:column;align-items:center;padding:14px 18px 10px}
+#lb .lbx{position:absolute;right:14px;top:12px;font-size:16px;z-index:2}
+#lb .lbmain{flex:1;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;gap:12px}
+#lb .lbimg{max-width:calc(100% - 120px);max-height:100%;object-fit:contain;border-radius:4px}
+#lb .lbp,#lb .lbn{font-size:30px;line-height:1;padding:10px 16px;background:rgba(255,255,255,.06)}
+#lb .lbinfo{max-width:900px;text-align:center;margin:8px 0 6px;font-size:13px}
+#lb .lbstrip{display:flex;gap:6px}
+#lb .lbstrip img{height:60px;border-radius:3px;opacity:.5;cursor:pointer;border:2px solid transparent}
+#lb .lbstrip img.on{opacity:1;border-color:#fff}
+.simgs img{height:260px}
+.rules{margin-top:12px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px}
+.rules summary{cursor:pointer;font-weight:600}
+.rules textarea{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px;resize:vertical}
+.tabs{display:flex;gap:2px;margin:18px 0 12px;border-bottom:1px solid var(--line)}
+.tabs button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;padding:8px 14px;color:var(--dim);font-size:13px}
+.tabs button.on{color:var(--text);border-bottom-color:var(--pick)}
+.tabs .n{font-size:11px;background:var(--panel2);border-radius:99px;padding:0 6px;margin-left:3px}
+.pane .sub:first-child{margin-bottom:4px}
+.batch{margin-bottom:18px;display:flex;flex-direction:column;gap:14px}
+.batch+.batch{border-top:1px dashed #444;padding-top:14px}
+.bhd{font-size:12px;color:var(--dim);display:flex;gap:8px;align-items:center}
+.batch.new .bhd{color:var(--text);font-weight:600}
+.newtag{background:var(--pick);color:#05210e;font-size:10px;font-weight:700;padding:1px 7px;border-radius:99px}
+.batch:not(.new) .sug{opacity:.82}
+.fw{position:relative}
+.fw .rm{position:absolute;right:6px;top:6px;padding:1px 7px;background:rgba(0,0,0,.6);border-color:transparent;opacity:.55;transition:opacity .15s}
+.fw:hover .rm{opacity:1}
+.fw .pin{position:absolute;left:6px;top:6px;padding:1px 7px;font-size:11px;background:rgba(255,179,64,.9);color:#000;border-color:transparent}
+#pk{position:fixed;inset:0;z-index:25;background:rgba(0,0,0,.7);display:none;align-items:center;justify-content:center}
+#pk .pkbox{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;width:min(1100px,94vw);max-height:86vh;display:flex;flex-direction:column;gap:10px}
+#pk input{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:5px 8px;width:220px}
+#pk .pkgrid{overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
+#pk .pkit{cursor:pointer;border:2px solid transparent;border-radius:6px;padding:3px}
+#pk .pkit:hover{border-color:var(--pick)}
+#pk .pkit img{width:100%;height:130px;object-fit:cover;border-radius:4px;display:block}
+.bhd.more{justify-content:center;color:#555;font-size:11px}
+.batch.cont{border-top:none!important;padding-top:0!important}
+#more{text-align:center;padding:24px 0 40px}
+.simgs figure[draggable="true"]{cursor:grab}
+.simgs figure.dragging{opacity:.35}
+.simgs figure.dropl{box-shadow:-3px 0 0 0 var(--pick)}
+.simgs figure.dropr{box-shadow:3px 0 0 0 var(--pick)}
+.sug{position:relative}
+.sug.busy>*:not(.busyl){filter:blur(1px) brightness(.6);pointer-events:none}
+.busyl{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;z-index:3;font-weight:600;text-align:center;padding:20px}
+.spin{width:28px;height:28px;border:3px solid #555;border-top-color:var(--pick);border-radius:50%;animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+#notices{position:fixed;right:16px;bottom:16px;z-index:40;display:flex;flex-direction:column;gap:8px;max-width:420px}
+.notice{background:#2a2a2a;border:1px solid #444;border-radius:10px;padding:10px 12px;display:flex;gap:10px;align-items:center;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+.notice span{flex:1}
+.sug.flash{animation:flash 1.6s ease-out}
+@keyframes flash{0%{box-shadow:0 0 0 3px var(--pick)}100%{box-shadow:0 0 0 0 transparent}}
+.tabs{position:sticky;top:0;z-index:12;background:rgba(18,18,18,.93);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);padding-top:6px;align-items:center}
+#tabst{margin-left:auto;display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:40%}
+.spin.sm{width:12px;height:12px;border-width:2px;display:inline-block}
+.est{position:absolute;left:6px;bottom:6px;font-size:10px;font-weight:700;padding:1px 6px;border-radius:4px;color:#000}
+.st-raw{background:#bdbdbd;color:#000}.st-editing{background:var(--edit);color:#000}.st-done{background:var(--pick);color:#05210e}
+span.st-raw,span.st-editing,span.st-done{padding:0 5px;border-radius:3px;font-size:11px}
+#ver,#crp{position:fixed;inset:0;z-index:26;background:rgba(0,0,0,.75);display:none;align-items:center;justify-content:center}
+#crp{z-index:27}
+.verbox{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;width:min(1200px,96vw);max-height:92vh;overflow:auto;display:flex;flex-direction:column;gap:10px}
+.verbox input{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:5px;padding:2px 6px}
+.vtable{display:grid;gap:10px;align-items:start}
+.vh{font-weight:600;font-size:12px;display:flex;gap:6px;align-items:center}
+.vm img{width:100%;border-radius:4px;display:block}
+.vm{position:relative}.vidx{position:absolute;left:4px;top:4px;background:rgba(0,0,0,.6);border-radius:4px;padding:0 6px;font-weight:700}
+.vc{position:relative;border-radius:5px;overflow:hidden;background:#000;cursor:pointer;max-height:320px;border:1px solid var(--line)}
+.vc img{width:100%;height:100%;object-fit:contain;display:block}
+.vcrop{position:absolute;inset:0;background-repeat:no-repeat}
+.vc .vb{position:absolute;left:4px;bottom:4px;font-size:10px;background:rgba(0,0,0,.7);padding:1px 6px;border-radius:4px}
+.vc.file .vb{background:var(--pick);color:#05210e;font-weight:700}
+.vc.miss{display:flex;align-items:center;justify-content:center;text-align:center;color:var(--dim);font-size:12px;cursor:default;aspect-ratio:3/4}
+.crpbox{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px;width:min(1100px,96vw);height:90vh;display:flex;flex-direction:column;gap:8px}
+.crpstage{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;background:#000;border-radius:6px;overflow:hidden}
+#crpimg{max-width:100%;max-height:100%;user-select:none;-webkit-user-drag:none}
+#crpbox{position:absolute;border:2px solid #fff;box-shadow:0 0 0 9999px rgba(0,0,0,.55);cursor:move}
+#crpbox i{position:absolute;right:-7px;bottom:-7px;width:14px;height:14px;background:#fff;border-radius:3px;cursor:nwse-resize}
+.vcard{display:grid;grid-template-columns:minmax(280px,1fr) 1.3fr;gap:14px;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:12px}
+.vcform{display:flex;flex-direction:column;gap:6px}
+.vcform .fl{display:grid;grid-template-columns:70px 1fr;gap:8px;align-items:start;font-size:12px;color:var(--dim)}
+.vcform input:not([type=checkbox]),.vcform textarea,.vcform select{width:100%;font:inherit;font-size:13px;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:5px;padding:4px 6px}
+.vcprev #cprev{display:flex;gap:8px;align-items:flex-start;margin-top:6px}
+.vcprev img{height:330px;border-radius:4px;box-shadow:0 2px 10px rgba(0,0,0,.5)}
+@media (max-width:1000px){.vcard{grid-template-columns:1fr}}
+.tplpanel{display:grid;grid-template-columns:minmax(320px,1fr) 1.2fr;gap:16px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:16px}
+.tplchat{display:flex;flex-direction:column;gap:8px;min-width:0}
+.tplchat .msgs{display:flex;flex-direction:column;gap:6px;max-height:320px;overflow:auto}
+.msg{padding:7px 10px;border-radius:9px;max-width:92%;white-space:pre-wrap;line-height:1.45}
+.msg.you{align-self:flex-end;background:#1f3a2a}
+.msg.ai{align-self:flex-start;background:var(--panel2)}
+.tplchat textarea{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px;resize:vertical}
+#tpljson{font:12px ui-monospace,Menlo,monospace}
+.tplprev #tplimgs{display:flex;gap:8px;align-items:flex-start;margin-top:6px;flex-wrap:wrap}
+.tplprev img{height:340px;border-radius:4px;box-shadow:0 2px 10px rgba(0,0,0,.5)}
+@media (max-width:1000px){.tplpanel{grid-template-columns:1fr}}
+</style></head><body><div id="app"></div><div class="toast" id="toast"></div>
+<script>
+const $=(s,e=document)=>e.querySelector(s);
+const app=$('#app');
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function api(p,body){const r=await fetch(p,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});const j=await r.json();if(!r.ok)throw new Error(j.error||r.statusText);return j;}
+let tt;function toast(m,ms=2600){const t=$('#toast');t.textContent=m;t.classList.add('show');clearTimeout(tt);tt=setTimeout(()=>t.classList.remove('show'),ms);}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const STATUS={cull:'To cull',picking:'Picked – copy',editing:'Editing',exporting:'Exporting',done:'Done'};
+let view='dash',dashFilter='active';
+function route(){const h=decodeURIComponent(location.hash.slice(1));if(h.startsWith('/shoot/')){const j=JUMP;JUMP=null;openShoot(h.slice(7),j);}else if(h.startsWith('/project/'))openProject(h.slice(9));else openDash();}
+let FEED={name:null,batches:[]};
+function feedCount(){return FEED.batches.reduce((a,b)=>a+b.sets.length,0);}
+function buildFeed(name,roll){
+  const out=[];
+  (roll||[]).forEach(x=>{const k=x.batch||0,last=out[out.length-1];
+    if(last&&last.n===k)last.sets.push(x);else out.push({n:k,t:(x.bt||x.time||0)*1000,via:x.via||'top',sets:[x]});});
+  FEED={name,batches:out};
+}
+window.addEventListener('hashchange',route);
+
+/* ------------------------------------------------ dashboard */
+async function openDash(){
+  view='dash';
+  let d;try{d=await api('/api/shoots');}catch(e){app.innerHTML='<div class="wrap">'+esc(e.message)+'</div>';return;}
+  const sh=d.shoots,sum=(f)=>sh.reduce((a,s)=>a+f(s),0);
+  const nCull=sh.filter(s=>s.status==='cull').length;
+  const filters=[['active','In progress'],['cull','To cull'],['picking','Picked – copy'],['editing','Editing'],['exporting','Exporting'],['done','Done'],['all','All']];
+  const list=sh.filter(s=>dashFilter==='all'||(dashFilter==='active'?s.status!=='done':s.status===dashFilter));
+  const cnt=k=>k==='all'?sh.length:k==='active'?sh.filter(s=>s.status!=='done').length:sh.filter(s=>s.status===k).length;
+  app.innerHTML=`<div class="dash"><div class="wrap">
+   <h1>PhotoFlow</h1><div class="root">${esc(d.root)}</div>
+   <div class="totals">
+    <div class="tot"><b>${nCull}</b><span>shoots to cull</span></div>
+    <div class="tot"><b>${sum(s=>s.pending)}</b><span>picks not yet copied to Working</span></div>
+    <div class="tot"><b>${sum(s=>s.status==='done'?0:s.to_edit)}</b><span>photos waiting to edit</span></div>
+    <div class="tot"><b>${sum(s=>s.status==='done'?0:s.to_export)}</b><span>edited, not exported</span></div>
+   </div>
+   <div id="card" class="sub" style="margin:-6px 0 14px;display:flex;gap:10px;align-items:center"></div>
+   <div id="projs" class="projs"></div>
+   <div class="bar-row"><div class="seg" id="df">${filters.map(([k,l])=>`<button data-f="${k}" class="${dashFilter===k?'on':''}">${l} <span class="sub">${cnt(k)}</span></button>`).join('')}</div>
+   <div class="legend"><span><i style="background:var(--exp)"></i>Exported</span><span><i style="background:var(--edit)"></i>Edited</span><span><i style="background:#cfcfcf"></i>In Working</span><span><i style="background:var(--pick)"></i>Picked</span></div></div>
+   <div class="rows">${list.map(row).join('')||'<div class="sub" style="padding:20px 8px">Nothing here.</div>'}</div>
+  </div></div>`;
+  cardStatus();
+  projStrip();
+  $('#df').onclick=e=>{const b=e.target.closest('button');if(b){dashFilter=b.dataset.f;openDash();}};
+  app.querySelectorAll('.row').forEach(r=>r.onclick=e=>{
+    const b=e.target.closest('button');
+    if(b){e.stopPropagation();api('/api/reveal',{shoot:r.dataset.n,which:b.dataset.w}).catch(err=>toast(err.message));return;}
+    location.hash='#/shoot/'+encodeURIComponent(r.dataset.n);});
+}
+let cardTimer;
+async function cardStatus(){
+  clearTimeout(cardTimer);const el=$('#card');if(!el||view!=='dash')return;
+  let c;try{c=await api('/api/card');}catch(e){return;}
+  const was=el.dataset.run==='1';el.dataset.run=c.running?'1':'';
+  let h='';
+  if(c.running)h=`Importing from ${esc(c.source)}… ${c.done}/${c.total}`;
+  else{h=c.cards.length?`Card: ${c.cards.map(esc).join(', ')} <button id="cardgo">Import from card</button>`:'No camera card inserted';
+    if(c.message&&c.time&&Date.now()/1000-c.time<3600)h+=` <span>· ${esc(c.message)}</span>`;}
+  el.innerHTML=h;
+  const b=$('#cardgo');if(b)b.onclick=()=>api('/api/card-import',{}).then(()=>setTimeout(cardStatus,500)).catch(e=>toast(e.message));
+  if(was&&!c.running){openDash();return;}
+  cardTimer=setTimeout(cardStatus,c.running?1000:4000);
+}
+/* ------------------------------------------------ projects */
+function pmenu(e,title,items){
+  e.preventDefault();let m=$('#pm');if(!m){m=document.createElement('div');m.id='pm';document.body.appendChild(m);
+    document.addEventListener('mousedown',ev=>{if(!ev.target.closest('#pm'))m.style.display='none';});}
+  m.innerHTML=(title?`<div class="hd">${esc(title)}</div>`:'')+items.map((it,i)=>it?`<div class="it" data-i="${i}"><span>${esc(it[0])}</span></div>`:'<div class="sep"></div>').join('');
+  m.style.display='block';
+  m.style.left=Math.min(e.clientX,innerWidth-m.offsetWidth-8)+'px';m.style.top=Math.min(e.clientY,innerHeight-m.offsetHeight-8)+'px';
+  m.onclick=ev=>{const it=ev.target.closest('.it');if(!it)return;m.style.display='none';items[+it.dataset.i][1]();};
+}
+async function openItems(shoot,stem){
+  const list=await apps();let f={};try{f=await api(`/api/files?shoot=${encodeURIComponent(shoot)}&stem=${encodeURIComponent(stem)}`);}catch(e){}
+  const def=lastApp(list),go=(app,which)=>api('/api/open',{shoot,stem,app:app.path||app,which}).then(r=>toast(`Opening ${r.path.split('/').pop()}${app.name?' in '+app.name:''}`)).catch(e=>toast(e.message));
+  const items=(def?[def,...list.filter(a=>a!==def)]:list).map(a=>[`Open in ${a.name}`+(f.working?'':' (original)'),()=>go(a,'auto')]);
+  if(!list.length)items.push(['Open with default app',()=>go('default','auto')]);
+  if(f.edited)items.push([`Continue editing ${f.edited.split('/').pop()}`,()=>go(def||'default','edited')]);
+  items.push(['Show in Finder',()=>go('finder','auto')]);
+  return items;
+}
+function askLink(cur){const v=prompt('小红书 link (optional) – paste the link or the whole share text.\nPhotos with the same link are grouped into one post.',cur||'');return v===null?null:v.trim();}
+function postPhotos(project,ids,done){const url=askLink();if(url===null)return;
+  api('/api/project',{name:project,photos:ids,url}).then(()=>{toast('Marked as posted');done&&done();}).catch(e=>toast(e.message));}
+let JUMP=null,aiTimer;
+async function projStrip(){
+  const el=$('#projs');if(!el)return;
+  let d;try{d=await api('/api/projects');}catch(e){return;}
+  el.innerHTML=d.projects.map(p=>`<button data-p="${esc(p.name)}">📍 ${esc(p.name)} <span class="sub">${p.ideas} ideas · ${p.posted} posted</span></button>`).join('')+'<button id="pnew" class="sub">+ Project</button>';
+  el.querySelectorAll('[data-p]').forEach(b=>b.onclick=()=>location.hash='#/project/'+encodeURIComponent(b.dataset.p));
+  $('#pnew').onclick=async()=>{const n=prompt('Project name');if(!n)return;const k=prompt('Folder keywords (comma separated)','')||'';
+    try{const r=await api('/api/project-new',{name:n,keywords:k.split(/[,，、]/)});location.hash='#/project/'+encodeURIComponent(r.name);}catch(e){toast(e.message);}};
+}
+const pthumb=(p,size='thumb')=>`/img?shoot=${encodeURIComponent(p.shoot)}&stem=${encodeURIComponent(p.stem)}&size=${size}`;
+async function openProject(name){
+  view='project';clearTimeout(aiTimer);
+  let P;try{P=await api('/api/project?name='+encodeURIComponent(name));}catch(e){toast(e.message);location.hash='#/';return;}
+  PRJ=P;
+  const c=P.counts;
+  const area=P.area?`GPS area ${P.area[0]}–${P.area[1]}N, ${P.area[2]}–${P.area[3]}E`:'no GPS area';
+  const sh=P.shoots.map(s=>`<div class="prow"><span class="nm">${esc(s.name)}</span>
+     <span class="sub">${s.photos} photos · ${s.match==='excluded'?'removed by you':s.match==='manual'?'added by you':s.match==='keyword'?'keyword':'GPS only'}${s.gps_in?` · ${s.gps_in} GPS in area`:''}${s.gps_out?` · ${s.gps_out} GPS outside`:''}</span>
+     <button data-s="${esc(s.name)}" data-m="${s.match==='excluded'?'reset':'exclude'}">${s.match==='excluded'?'Undo':'Remove'}</button></div>`).join('');
+  app.innerHTML=`<div class="dash"><div class="wrap">
+   <div style="display:flex;gap:10px;align-items:center"><button onclick="location.hash='#/'">← All shoots</button><h1>📍 ${esc(P.name)}</h1></div>
+   <div class="root">${esc(P.brief)}</div>
+   <div class="totals">
+    <div class="tot"><b>${c.pool}</b><span>unposted photos (${c.picked} picked)</span></div>
+    <div class="tot"><b>${c.scored}<span class="sub" style="font-size:14px"> / ${c.pool}</span></b><span>analysed by AI (kept – never re-analysed)</span></div>
+    <div class="tot"><b>${P.suggestions.filter(x=>x.status==='queued').length}</b><span>sets to edit &amp; post</span></div>
+    <div class="tot"><b>${c.posted}</b><span>posts published</span></div>
+   </div>
+   <div class="bar-row">
+    <button id="aigo" title="AI looks at a random batch of good photos and builds new sets">🧠 AI 重新配组</button>
+    <button id="aian" ${c.pool-c.scored?'':'disabled'}>🔍 Analyse more photos (${Math.min(P.batch_max,c.pool-c.scored)} of ${c.pool-c.scored} left)</button><span id="aist" class="sub"></span></div>
+   <div class="sub" style="margin-top:6px">🎲 摇一摇: just scroll down – more sets load by themselves, built on this Mac from the saved analysis (no AI, no cost). 👍 saves a set and teaches it what you like; 👎 never shows that combination again. ✍️ asks AI for a caption only for sets you keep.${P.runs.length?'<br>Recent AI runs: '+P.runs.map(r=>`${new Date(r.time*1000).toLocaleDateString()} ${r.mode||'suggest'}${r.scored?' '+r.scored+' new':''} · $${(r.cost||0).toFixed(2)}`).join(' · '):''}</div>
+   <div class="tabs" id="ptabs">
+    <button data-t="roll">🎲 摇一摇</button>
+    <button data-t="queued">✅ 待修图发布 <span class="n">${P.suggestions.filter(x=>x.status==='queued').length}</span></button>
+    <button data-t="ready">🖼 成图 <span class="n">${P.suggestions.filter(x=>x.status==='ready').length}</span></button>
+    <button data-t="ai">🧠 AI 推荐 <span class="n">${P.suggestions.filter(x=>x.status!=='queued'&&x.status!=='ready').length}</span></button>
+    <button data-t="posted">📮 Posted <span class="n">${P.posted.length}</span></button>
+    <button data-t="trash">🗑 回收站 <span class="n">${P.trash.length}</span></button>
+    <button data-t="settings">⚙️ 设置</button>
+    <span id="tabst" class="sub"></span>
+   </div>
+   <div class="pane" data-p="roll">
+   <div class="bar-row" style="justify-content:flex-end"><button id="clearroll" class="sub" title="Remove all shuffled sets from this page">🧹 清空摇过的</button></div>
+   <div id="hint"></div>
+   <div id="rollbox" class="sugs"></div>
+   </div>
+   <div class="pane" data-p="queued">
+   <div class="sub">Sets you're happy with. Their photos are left out of 🎲 and AI regrouping until you post them or move the set out.</div>
+   <div id="sugs" class="sugs">${P.suggestions.filter(x=>x.status==='queued').map(s=>sug(s,'queued')).join('')||'<div class="sub" style="padding:8px 0">Nothing here yet – 🎲 and press ✅ on a set you like.</div>'}</div>
+   </div>
+   <div class="pane" data-p="ready">
+   <div class="sub">Finished sets. Open 🛠 版本与导出 to check each platform’s version (your own crops or auto crops of the master) and export them to 05_Distribute.</div>
+   <div id="readybox" class="sugs">${P.suggestions.filter(x=>x.status==='ready').map(s=>sug(s,'ready')).join('')||'<div class="sub" style="padding:8px 0">Nothing here yet – when a set in ✅ 待修图发布 is edited, press 🖼 进入成图.</div>'}</div>
+   </div>
+   <div class="pane" data-p="ai">
+   <div class="sub">Sets from 🧠 AI 重新配组. ✅ moves a set to 待修图发布.</div>
+   <div id="aisugs" class="sugs">${P.suggestions.filter(x=>x.status!=='queued'&&x.status!=='ready').map(s=>sug(s,'ai')).join('')||'<div class="sub" style="padding:8px 0">No AI suggestions – press 🧠 AI 重新配组.</div>'}</div>
+   </div>
+   <div class="pane" data-p="trash">
+   <div class="sub">Sets you removed. Sets made or captioned by AI (they cost tokens) are kept here forever – restore them any time.</div>
+   <div id="trashbox" class="sugs">${P.trash.map(s=>sug(s,'trash')).join('')||'<div class="sub" style="padding:8px 0">The bin is empty.</div>'}</div>
+   </div>
+   <div class="pane" data-p="posted">
+   <div>${P.posted.map(x=>`<div class="prow"><span class="nm">${x.url?`<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title||'小红书 post')} ↗</a>`:esc(x.title||'(untitled)')}</span><span class="sub">${new Date(x.time*1000).toLocaleDateString()} · ${x.photos.length} photo${x.photos.length>1?'s':''}${x.url?'':' · no link'}</span><span class="pth">${x.photos.map(id=>{const [s,t]=id.split('|');return `<img data-pid="${esc(id)}" title="${esc(t)} · right-click for more" src="${pthumb({shoot:s,stem:t})}">`;}).join('')}</span><button data-l="${x.time}">${x.url?'Edit link':'Add link'}</button><button data-u="${x.time}" style="margin-left:0">Undo</button></div>`).join('')||'<div class="sub">Nothing marked as posted yet. Right-click a photo (here or while culling) to mark it.</div>'}</div>
+   </div>
+   <div class="pane" data-p="settings">
+   <div id="tplpanel" class="tplpanel"></div>
+   <details class="rules" open><summary>⚙️ 分组 &amp; 修图规则 · Rules <span class="sub">${P.set_min===P.set_max?P.set_min:P.set_min+'–'+P.set_max} photos per set${P.context?' · series context':''}${P.group_prompt?' · grouping prompt':''}</span></summary>
+    <div class="sub" style="margin:6px 0">Tell the AI how to group this project – themes, what to avoid, order, mood… It is used when analysing photos, 🧠 regrouping and ✍️ captions. 🎲 shuffle (no AI) only uses the number of photos.</div>
+    <div style="margin:4px 0 2px;font-weight:600">📘 系列资料 · Series context</div>
+    <div class="sub" style="margin-bottom:4px">Posting rules, past posts, story style… Used by 🧠 regrouping and ✍️ captions (not by photo analysis, to keep that cheap).</div>
+    <textarea id="ctx" rows="6" placeholder="Paste your series notes here (Markdown is fine)">${esc(P.context||'')}</textarea>
+    <div style="margin:10px 0 2px;font-weight:600">🧩 分组说明 · Grouping prompt</div>
+    <textarea id="gp" rows="4" placeholder="例：每组以一张有人物的照片开头；同一组最好是同一天拍的；尽量把江之岛灯塔和富士山分开成不同组；不要用自拍；色调要统一……">${esc(P.group_prompt||'')}</textarea>
+    <div style="margin-top:10px;font-weight:600">✎ 修图建议规则 · Editing advice</div>
+    <div class="sub" style="margin:4px 0">Which editor you use and how the AI should write editing tips (tool names, language, numbers). Default: Pixelmator Pro, English UI.</div>
+    <textarea id="ep" rows="7">${esc(P.edit_prompt||'')}</textarea>
+    <div class="bar-row" style="margin-top:6px">Photos per set: <select id="smin">${[2,3,4,5,6,7,8,9].map(n=>`<option ${n===P.set_min?'selected':''}>${n}</option>`).join('')}</select> to
+     <select id="smax">${[2,3,4,5,6,7,8,9].map(n=>`<option ${n===P.set_max?'selected':''}>${n}</option>`).join('')}</select>
+     <button id="gpsave" class="primary">Save rules</button><button id="epreset" title="Restore the Pixelmator Pro (English) editing rules">Reset editing rules</button></div>
+   </details>
+   <h2>Shoots in this project</h2>
+   <div class="sub" style="margin-bottom:6px">A photo with GPS is included only if it was taken inside the area (${area}). Photos without GPS follow their shoot: keyword match (${P.keywords.map(esc).join('、')}) or added by you.</div>
+   <div>${sh}</div>
+   <div class="bar-row" style="margin-top:10px"><select id="addsh"><option value="">Add a shoot…</option>${P.other_shoots.map(s=>`<option>${esc(s)}</option>`).join('')}</select>
+    <button id="kw">Edit keywords</button><button id="br">Edit project description</button></div>
+   </div>
+  </div></div>`;
+  const upd=b=>api('/api/project',Object.assign({name:P.name},b)).then(()=>openProject(P.name)).catch(e=>toast(e.message));
+  PUPD=upd;
+  app.querySelectorAll('[data-s]').forEach(b=>b.onclick=()=>upd({shoot:b.dataset.s,mode:b.dataset.m}));
+  app.querySelectorAll('[data-u]').forEach(b=>b.onclick=()=>upd({unpost:+b.dataset.u}));
+  app.querySelectorAll('[data-l]').forEach(b=>b.onclick=()=>{const x=P.posted.find(y=>y.time==b.dataset.l);const url=askLink(x&&x.url);
+    if(url===null)return;const t=prompt('Post title (optional)',x&&x.title||'');upd({set_url:+b.dataset.l,url,title:t===null?undefined:t});});
+  app.querySelectorAll('img[data-pid]').forEach(im=>im.oncontextmenu=async e=>{e.preventDefault();const [sh,st]=im.dataset.pid.split('|');const oi=await openItems(sh,st);
+    pmenu(e,st,[...oi,null,['Unmark as posted',()=>upd({unpost_photo:im.dataset.pid})],
+    ['Open in shoot',()=>{JUMP=st;location.hash='#/shoot/'+encodeURIComponent(sh);}]]);});
+  $('#addsh').onchange=e=>e.target.value&&upd({shoot:e.target.value,mode:'include'});
+  $('#kw').onclick=()=>{const k=prompt('Folder keywords (comma separated)',P.keywords.join(', '));if(k!=null)upd({keywords:k.split(/[,，、]/)});};
+  $('#gpsave').onclick=()=>{const lo=+$('#smin').value,hi=Math.max(lo,+$('#smax').value);
+    api('/api/project',{name:P.name,context:$('#ctx').value,group_prompt:$('#gp').value,edit_prompt:$('#ep').value,set_min:lo,set_max:hi}).then(()=>{toast('Rules saved');openProject(P.name);}).catch(e=>toast(e.message));};
+  $('#epreset').onclick=()=>{if(confirm('Replace the editing rules with the Pixelmator Pro (English) default?'))
+    api('/api/project',{name:P.name,edit_prompt:'__default__'}).then(()=>{toast('Editing rules reset');openProject(P.name);}).catch(e=>toast(e.message));};
+  $('#br').onclick=()=>{const k=prompt('What is this project about? (the AI reads this)',P.brief);if(k!=null)upd({brief:k});};
+  bindCards($('#sugs'));if($('#aisugs'))bindCards($('#aisugs'));bindCards($('#trashbox'));bindCards($('#readybox'));
+  $('#ptabs').onclick=e=>{const b=e.target.closest('[data-t]');if(b)setTab(b.dataset.t);};
+  setTab(PTAB);
+  buildFeed(P.name,P.roll);renderFeed();
+  const dash=app.querySelector('.dash'),sk='pf_rollscroll_'+P.name;
+  let st=0;dash.addEventListener('scroll',()=>{if(PTAB!=='roll')return;clearTimeout(st);st=setTimeout(()=>{try{localStorage.setItem(sk,dash.scrollTop);}catch(e){}},200);},{passive:true});
+  if(PTAB==='roll'&&!JUMPSET){const y=+(localStorage.getItem(sk)||0);if(y)setTimeout(()=>{dash.scrollTop=y;},60);}
+  $('#clearroll').onclick=()=>{if(!feedCount())return;if(confirm('Clear all shuffled sets from this page? (✅ 待修图发布 sets are not affected)'))
+    api('/api/project',{name:P.name,clear_roll:1}).then(()=>{FEED.batches=[];try{localStorage.removeItem('pf_rollscroll_'+P.name);}catch(e){}renderFeed();toast('Cleared');}).catch(e=>toast(e.message));};
+  $('#aigo').onclick=()=>{if(confirm('AI 重新配组 uses tokens (roughly $0.1–0.3). Continue?'))api('/api/ai-suggest',{name:P.name}).then(a=>{setTab('ai');watchJob(a);aiPoll();}).catch(e=>toast(e.message));};
+  $('#aian').onclick=()=>api('/api/ai-suggest',{name:P.name,mode:'analyze'}).then(a=>{watchJob(a);aiPoll();}).catch(e=>toast(e.message));
+  aiPoll(true);
+  markBusy();
+  if(JUMPSET&&JUMPSET.project===P.name){const j=JUMPSET;JUMPSET=null;setTimeout(()=>goToSet(j),100);}
+}
+let ROLLN=10,MORE_BUSY=false,MORE_OBS=null;
+let PRJ=null,PUPD=null,PTAB=(()=>{try{return localStorage.getItem('pf_ptab')||'roll';}catch(e){return 'roll';}})();
+function setTab(t){PTAB=t;try{localStorage.setItem('pf_ptab',t);}catch(e){}
+  app.querySelectorAll('#ptabs [data-t]').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
+  app.querySelectorAll('.pane').forEach(p=>p.style.display=p.dataset.p===t?'':'none');
+  if(t==='settings')loadTemplatePanel();
+  if(t==='roll')setTimeout(()=>{const el=$('#more'),root=app.querySelector('.dash');if(el&&root&&el.getBoundingClientRect().top<root.clientHeight+1600)loadMore();},0);}
+function batchHTML(b,i){
+  const head=i===0?'':`<div class="bhd more">· · · ${new Date(b.t).toLocaleString([], {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}</div>`;
+  return `<div class="batch cont">${head}
+     ${b.sets.length?b.sets.map(s=>sug(s,'roll')).join(''):''}</div>`;
+}
+function renderFeed(since){
+  const box=$('#rollbox');if(!box)return;
+  if(PRJ)PRJ.roll=FEED.batches.flatMap(b=>b.sets);
+  box.innerHTML=FEED.batches.map(batchHTML).join('')+'<div id="more" class="sub">Loading more sets…</div>';
+  bindCards(box);
+  if(since!==undefined)$('#hint').innerHTML=since>=10?`<div class="sub" style="margin-top:10px;color:var(--edit)">看了很多组还没满意？试试 🧠 AI 重新配组 – it looks at the photos themselves and builds story-driven sets.</div>`:'';
+  const n=app.querySelector('#ptabs [data-t="roll"]');if(n)n.innerHTML='🎲 摇一摇'+(feedCount()?` <span class="n">${feedCount()}</span>`:'');
+  watchMore();
+}
+function watchMore(){
+  if(MORE_OBS)MORE_OBS.disconnect();
+  const el=$('#more'),root=app.querySelector('.dash');if(!el||!root)return;
+  MORE_OBS=new IntersectionObserver(es=>{if(es.some(e=>e.isIntersecting))loadMore();},{root,rootMargin:'0px 0px 1600px 0px'});
+  MORE_OBS.observe(el);
+}
+async function loadMore(){
+  if(MORE_BUSY||PTAB!=='roll'||!PRJ)return;MORE_BUSY=true;
+  try{const r=await api('/api/roll',{name:PRJ.name,n:ROLLN,where:'bottom'});
+    const b={n:r.batch,t:Date.now(),via:'bottom',sets:r.sets};FEED.batches.push(b);PRJ.roll=FEED.batches.flatMap(x=>x.sets);
+    const tmp=document.createElement('div');tmp.innerHTML=batchHTML(b,FEED.batches.length-1);const node=tmp.firstElementChild;
+    $('#more').before(node);bindCards(node);
+    const n=app.querySelector('#ptabs [data-t="roll"] .n');if(n)n.textContent=feedCount();else renderTabCount();
+  }catch(e){$('#more').textContent=e.message;MORE_BUSY=false;return;}
+  MORE_BUSY=false;
+  // still near the bottom (e.g. a tall screen)? keep filling
+  const el=$('#more'),root=app.querySelector('.dash');
+  if(el&&root&&el.getBoundingClientRect().top<root.clientHeight+1600)setTimeout(loadMore,50);
+}
+function renderTabCount(){const t=app.querySelector('#ptabs [data-t="roll"]');if(t)t.innerHTML='🎲 摇一摇'+(feedCount()?` <span class="n">${feedCount()}</span>`:'');}
+function dropFromFeed(id){FEED.batches.forEach(b=>b.sets=b.sets.filter(x=>x.id!==id));if(PRJ)PRJ.roll=FEED.batches.flatMap(b=>b.sets);
+  const n=app.querySelector('#ptabs [data-t="roll"] .n');if(n)n.textContent=feedCount();}
+let LB=null;
+function lightbox(photos,i,setId){
+  LB={photos,i,setId};let el=$('#lb');
+  if(!el){el=document.createElement('div');el.id='lb';document.body.appendChild(el);
+    el.addEventListener('click',e=>{if(e.target===el||e.target.classList.contains('lbx'))closeLB();
+      const n=e.target.closest('[data-n]');if(n){LB.i=+n.dataset.n;drawLB();}
+      if(e.target.classList.contains('lbp'))stepLB(-1);if(e.target.classList.contains('lbn'))stepLB(1);});
+    el.addEventListener('contextmenu',async e=>{if(!e.target.closest('.lbimg'))return;e.preventDefault();const p=LB.photos[LB.i];
+      const oi=await openItems(p.shoot,p.stem);
+      const rm=LB.setId?[['✕ 从这组剔除 · Remove from this set',()=>{const sid=LB.setId,pid=p.id;editSet(sid,'remove',pid).then(s=>{if(!s)return;
+        if(!s.photos.length){closeLB();return;}LB.photos=s.photos;LB.i=Math.min(LB.i,s.photos.length-1);drawLB();});}],null]:[];
+      pmenu(e,p.stem,[...rm,...oi,null,['Open in shoot',()=>{closeLB();JUMP=p.stem;location.hash='#/shoot/'+encodeURIComponent(p.shoot);}]]);});}
+  el.style.display='flex';drawLB();
+}
+function drawLB(){
+  const el=$('#lb'),p=LB.photos[LB.i],n=LB.photos.length;
+  el.innerHTML=`<button class="lbx" title="Close (Esc)">✕</button>
+   <div class="lbmain"><button class="lbp" ${n<2?'disabled':''}>‹</button>
+    <img class="lbimg" src="${pthumb(p,'preview')}" title="Right-click: open in Pixelmator…"><button class="lbn" ${n<2?'disabled':''}>›</button></div>
+   <div class="lbinfo"><b>${LB.i+1} / ${n}</b> · ${esc(p.stem)} <span class="sub">${esc(p.shoot)} · ${p.score}/10${p.role?' · '+esc(p.role):''}</span>
+    ${p.subject?`<div>${esc(p.subject)}</div>`:''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</div>
+   <div class="lbstrip">${LB.photos.map((q,k)=>`<img data-n="${k}" class="${k===LB.i?'on':''}" src="${pthumb(q)}">`).join('')}</div>`;
+}
+function stepLB(d){if(!LB)return;LB.i=(LB.i+d+LB.photos.length)%LB.photos.length;drawLB();}
+function closeLB(){const el=$('#lb');if(el)el.style.display='none';LB=null;}
+window.addEventListener('keydown',e=>{if(!LB||$('#lb').style.display!=='flex')return;
+  const k=e.key;if(k==='Escape')closeLB();else if(k==='ArrowLeft')stepLB(-1);else if(k==='ArrowRight'||k===' ')stepLB(1);else return;
+  e.preventDefault();e.stopImmediatePropagation();},true);
+function replaceSet(set){
+  FEED.batches.forEach(b=>b.sets=b.sets.map(x=>x.id===set.id?set:x));
+  if(PRJ){PRJ.suggestions=PRJ.suggestions.map(x=>x.id===set.id?Object.assign({},x,set):x);PRJ.roll=FEED.batches.flatMap(b=>b.sets);}
+  const card=app.querySelector(`.sug[data-id="${set.id}"]`);if(!card)return;
+  const kind=card.dataset.kind,parent=card.parentElement;card.outerHTML=sug(PRJ.suggestions.find(x=>x.id===set.id)||set,kind);bindCards(parent);
+}
+function editSet(id,op,photo){return api('/api/set-edit',{name:PRJ.name,set:id,op,photo}).then(s=>{replaceSet(s);return s;}).catch(e=>toast(e.message));}
+async function openPicker(id){
+  let el=$('#pk');if(!el){el=document.createElement('div');el.id='pk';document.body.appendChild(el);}
+  el.innerHTML='<div class="pkbox"><div class="sub">Loading…</div></div>';el.style.display='flex';
+  let d;try{d=await api('/api/set-candidates',{name:PRJ.name,set:id});}catch(e){toast(e.message);el.style.display='none';return;}
+  const draw=f=>{const list=d.photos.filter(p=>!f||(p.subject+' '+p.tags.join(' ')+' '+p.shoot).includes(f));
+    el.querySelector('.pkgrid').innerHTML=list.map(p=>`<div class="pkit" data-id="${esc(p.id)}" title="${esc(p.subject)}"><img src="${pthumb(p)}"><div class="sub">${p.score}/10 · ${esc(p.tags.slice(0,3).join(' · '))}</div></div>`).join('')||'<div class="sub">No match.</div>';};
+  el.innerHTML=`<div class="pkbox"><div class="bar-row"><b>➕ Add photos</b><span class="sub">best matches for this set first · click to add</span>
+    <input id="pkf" placeholder="filter: 富士山, 剪影, 1017…" style="margin-left:auto"><button id="pkx">Done</button></div><div class="pkgrid"></div></div>`;
+  draw('');
+  $('#pkf').oninput=e=>draw(e.target.value.trim());
+  $('#pkx').onclick=()=>el.style.display='none';
+  el.onclick=async e=>{if(e.target===el){el.style.display='none';return;}const it=e.target.closest('.pkit');if(!it)return;
+    const s=await editSet(id,'add',it.dataset.id);if(s){it.remove();d.photos=d.photos.filter(p=>p.id!==it.dataset.id);toast('Added');}};
+}
+function bindCards(root){
+  setTimeout(markBusy,0);
+  const P=PRJ,upd=PUPD;
+  root.querySelectorAll('.sug').forEach(card=>{
+    const id=card.dataset.id,q=s=>card.querySelector(s);
+    const like=q('.like'),dis=q('.dislike');
+    if(like)like.onclick=()=>api('/api/project',{name:P.name,keep_roll:id}).then(()=>{toast('Added to 待修图发布 – these photos won’t be shuffled for now');card.remove();dropFromFeed(id);
+      const n=app.querySelector('#ptabs [data-t="queued"] .n');if(n)n.textContent=+n.textContent+1;}).catch(e=>toast(e.message));
+    if(q('.queue'))q('.queue').onclick=()=>upd({queue:id}).then(()=>toast('Added to 待修图发布'));
+    if(q('.unqueue'))q('.unqueue').onclick=()=>{const st=(P.suggestions.find(x=>x.id===id)||{});const paid=st.source==='ai'||st.captioned;
+      upd({unqueue:id}).then(()=>toast(paid?'Moved to 🧠 AI 推荐 – photos can be shuffled again':'Back in the 🎲 feed – photos can be shuffled again'));};
+    if(q('.toready'))q('.toready').onclick=()=>{const st=Object.values((P.suggestions.find(x=>x.id===id)||{}).edit_state||{});
+      if(st.some(x=>x!=='done')&&!confirm('Not every photo is finished yet. Move to 成图 anyway?'))return;
+      upd({to_ready:id}).then(()=>{toast('Moved to 🖼 成图');setTab('ready');});};
+    if(q('.toqueued'))q('.toqueued').onclick=()=>upd({to_queued:id}).then(()=>toast('Back in ✅ 待修图发布'));
+    if(q('.vers'))q('.vers').onclick=()=>openVersions(id);
+    if(q('.trash'))q('.trash').onclick=()=>upd({trash:id}).then(()=>toast('Moved to 🗑 回收站 – restore it any time'));
+    if(q('.restore'))q('.restore').onclick=()=>upd({restore:id}).then(()=>toast('Restored'));
+    if(q('.purge'))q('.purge').onclick=()=>{if(confirm('Delete this shuffle set for good? It cannot be restored.'))upd({purge:id}).then(()=>toast('Deleted'));};
+    if(dis)dis.onclick=()=>api('/api/project',{name:P.name,dislike_roll:id}).then(()=>{card.remove();dropFromFeed(id);toast('Won’t show this combination again');}).catch(e=>toast(e.message));
+    if(q('.post'))q('.post').onclick=()=>{const url=askLink();if(url!==null)upd({post:id,url}).then(()=>toast('Marked as posted'));};
+    if(q('.skip'))q('.skip').onclick=()=>upd({skip:id});
+    if(q('.copy'))q('.copy').onclick=()=>{const t=q('.cap').innerText;navigator.clipboard.writeText(t).then(()=>toast('Copied'),()=>toast('Copy failed'));};
+    if(q('.fill'))q('.fill').onclick=()=>editSet(id,'fill').then(s=>s&&toast('补全 – your photos kept, the rest drawn to match'));
+    if(q('.addp'))q('.addp').onclick=()=>openPicker(id);
+    if(q('.aifill'))q('.aifill').onclick=()=>{const idea=prompt('🧠 AI 补全 – 这一组想讲什么？\n例：「从白天走到天黑，最后一张要有江之岛灯塔」「以人物背影开头，结尾留一张空镜」\n（留空 = 让 AI 自己补得更完整）\nYour own photos stay; photos marked 补 can be replaced. Costs a few cents.',(PRJ.suggestions.concat(PRJ.roll||[]).find(x=>x.id===id)||{}).fill_idea||'');
+      if(idea===null)return;api('/api/ai-fill',{name:P.name,set:id,idea}).then(a=>{toast('🧠 AI 补全 is working – keep browsing, you’ll get a message when it’s done');watchJob(a);aiPoll();}).catch(e=>toast(e.message));};
+    let dragFrom=null;const box=card.querySelector('.simgs');
+    box.querySelectorAll('figure[draggable="true"]').forEach(f=>{
+      f.ondragstart=e=>{dragFrom=f;f.classList.add('dragging');if(e.dataTransfer){e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',f.dataset.pid);}};
+      f.ondragend=()=>{f.classList.remove('dragging');box.querySelectorAll('figure').forEach(x=>x.classList.remove('dropl','dropr'));};
+      f.ondragover=e=>{if(!dragFrom||dragFrom===f)return;e.preventDefault();const r=f.getBoundingClientRect(),left=e.clientX<r.left+r.width/2;
+        f.classList.toggle('dropl',left);f.classList.toggle('dropr',!left);};
+      f.ondragleave=()=>f.classList.remove('dropl','dropr');
+      f.ondrop=e=>{e.preventDefault();if(!dragFrom||dragFrom===f)return;const left=f.classList.contains('dropl');
+        f.classList.remove('dropl','dropr');left?f.before(dragFrom):f.after(dragFrom);
+        const ids=[...box.querySelectorAll('figure')].map(x=>x.dataset.pid);dragFrom=null;editSet(id,'order',ids).then(s=>s&&toast('Order saved'));};
+    });
+    card.querySelectorAll('[data-rm]').forEach(b=>b.onclick=e=>{e.stopPropagation();editSet(id,'remove',b.dataset.rm);});
+    card.querySelectorAll('[data-pin]').forEach(b=>b.onclick=e=>{e.stopPropagation();editSet(id,'keep',b.dataset.pin);});
+    if(q('.write'))q('.write').onclick=()=>{const n=prompt('Post number for this post (e.g. 14). Leave empty if not decided yet – the caption will say 第N篇.','');
+      if(n===null)return;api('/api/ai-caption',{name:P.name,set:id,post_no:n}).then(a=>{toast('✍️ Writing the caption – keep browsing, you’ll get a message when it’s done');watchJob(a);aiPoll();}).catch(e=>toast(e.message));};
+    const all=[...(P.roll||[]),...P.suggestions,...(P.trash||[])],set=all.find(x=>x.id===id);
+    card.querySelectorAll('img[data-sh]').forEach((im,k)=>{
+      const go=()=>{JUMP=im.dataset.st;location.hash='#/shoot/'+encodeURIComponent(im.dataset.sh);};
+      im.onclick=()=>set?lightbox(set.photos,k,id):go();
+      im.oncontextmenu=async e=>{e.preventDefault();const oi=await openItems(im.dataset.sh,im.dataset.st);
+        pmenu(e,im.dataset.st,[['✕ 从这组剔除 · Remove from this set',()=>editSet(id,'remove',im.dataset.id)],null,...oi,null,['Mark this photo as posted…',()=>postPhotos(P.name,[im.dataset.id],()=>openProject(P.name))],
+        ['Already posted – add to an earlier post…',()=>pickPost(P,im.dataset.id)],null,['Open in shoot',go]]);};});
+  });
+}
+async function aiPoll(first){
+  clearTimeout(aiTimer);const el=$('#aist'),b=$('#aigo');if(!el||view!=='project')return;
+  let a;try{a=await api('/api/ai');}catch(e){return;}
+  b.disabled=a.running;const b2=$('#aian');if(b2&&a.running)b2.disabled=true;
+  app.querySelectorAll('.write').forEach(w=>w.disabled=a.running);
+  el.textContent=a.running?a.step:a.error?'⚠ '+a.error:(first===true?'':a.step+(a.cost?` · $${a.cost.toFixed(2)}`:''));
+  const ts=$('#tabst');if(ts)ts.innerHTML=a.running?'<span class="spin sm"></span> '+esc(a.step):'';
+  if(a.running){aiTimer=setTimeout(aiPoll,1500);watchJob(a);}
+}
+let AIJOB=null,JOBT=null,JUMPSET=null;
+const JOBNAME={template:'🎨 模板',fill:'🧠 AI 补全',caption:'✍️ 文案',suggest:'🧠 AI 重新配组',analyze:'🔍 照片分析'};
+function watchJob(a){
+  if(!a||!a.running)return;
+  if(!AIJOB||AIJOB.job!==a.job){AIJOB={job:a.job,mode:a.mode,set:a.set,project:a.project};markBusy();}
+  clearTimeout(JOBT);JOBT=setTimeout(pollJob,1500);
+}
+async function pollJob(){
+  if(!AIJOB)return;let a;try{a=await api('/api/ai');}catch(e){JOBT=setTimeout(pollJob,3000);return;}
+  if(a.running&&a.job===AIJOB.job){markBusy(a.step);JOBT=setTimeout(pollJob,1500);return;}
+  const job=AIJOB;AIJOB=null;markBusy();
+  if(a.error&&a.job===job.job){notice(`⚠ ${JOBNAME[job.mode]||'AI'} failed: ${a.error}`,job);return;}
+  // refresh what changed – in place, without jumping
+  let P2=null;try{P2=await api('/api/project?name='+encodeURIComponent(job.project));}catch(e){}
+  const here=view==='project'&&PRJ&&PRJ.name===job.project;
+  if(P2&&here){
+    if(job.set){const set=(P2.roll||[]).concat(P2.suggestions,P2.trash||[]).find(x=>x.id===job.set);if(set)replaceSet(set);}
+    else{const d=app.querySelector('.dash'),y=d?d.scrollTop:0;await openProject(job.project);const d2=app.querySelector('.dash');if(d2)d2.scrollTop=y;}
+  }
+  const cost=a.cost?` · $${a.cost.toFixed(2)}`:'';
+  const msg=job.mode==='fill'?`${JOBNAME.fill} done – ${a.step.replace(/^AI 补全 done – /,'')}${cost}`
+    :job.mode==='caption'?`${JOBNAME.caption} ready${cost}`
+    :job.mode==='suggest'?`${JOBNAME.suggest} done – new sets in 🧠 AI 推荐${cost}`
+    :`${JOBNAME[job.mode]||'AI'} done${cost}`;
+  notice(msg,job);
+  if(document.hidden&&window.Notification&&Notification.permission==='granted')new Notification('PhotoFlow',{body:msg});
+}
+function markBusy(step){
+  app.querySelectorAll('.sug.busy').forEach(c=>{if(!AIJOB||c.dataset.id!==AIJOB.set){c.classList.remove('busy');const l=c.querySelector('.busyl');if(l)l.remove();}});
+  if(!AIJOB||!AIJOB.set)return;
+  const c=app.querySelector(`.sug[data-id="${AIJOB.set}"]`);if(!c)return;
+  c.classList.add('busy');let l=c.querySelector('.busyl');
+  if(!l){l=document.createElement('div');l.className='busyl';c.appendChild(l);}
+  l.innerHTML=`<div class="spin"></div><div>${esc(step||(JOBNAME[AIJOB.mode]||'AI')+' working…')}</div><div class="sub">You can keep browsing – you’ll get a message when it’s done.</div>`;
+}
+function notice(text,job){
+  let box=$('#notices');if(!box){box=document.createElement('div');box.id='notices';document.body.appendChild(box);}
+  const n=document.createElement('div');n.className='notice';
+  n.innerHTML=`<span>${esc(text)}</span>${job&&(job.set||job.mode==='suggest')?'<button class="primary go">查看 →</button>':''}<button class="x">✕</button>`;
+  box.appendChild(n);
+  const close=()=>n.remove();n.querySelector('.x').onclick=close;
+  const go=n.querySelector('.go');if(go)go.onclick=()=>{close();goToSet(job);};
+  setTimeout(close,30000);
+}
+function tabOfSet(id){
+  if(!PRJ)return 'roll';
+  if((PRJ.roll||[]).some(x=>x.id===id))return 'roll';
+  if((PRJ.trash||[]).some(x=>x.id===id))return 'trash';
+  const s=PRJ.suggestions.find(x=>x.id===id);return s&&s.status==='queued'?'queued':s&&s.status==='ready'?'ready':'ai';
+}
+function goToSet(job){
+  const here=view==='project'&&PRJ&&PRJ.name===job.project;
+  if(!here){JUMPSET=job;location.hash='#/project/'+encodeURIComponent(job.project);return;}
+  if(!job.set){setTab('ai');app.querySelector('.dash').scrollTo({top:0,behavior:'smooth'});return;}
+  setTab(tabOfSet(job.set));
+  const c=app.querySelector(`.sug[data-id="${job.set}"]`);if(!c){toast('That set is no longer on this page');return;}
+  c.scrollIntoView({behavior:'smooth',block:'center'});c.classList.remove('flash');void c.offsetWidth;c.classList.add('flash');
+}
+// a job may already be running when the page opens (e.g. after a reload)
+api('/api/ai').then(a=>{if(a.running)watchJob(a);}).catch(()=>{});
+if(window.Notification&&Notification.permission==='default')document.addEventListener('click',()=>{try{Notification.requestPermission();}catch(e){}},{once:true});
+/* ------------------------------------------------ 成图: versions & export */
+const STATE_LBL={raw:['原图','st-raw'],editing:['修图中','st-editing'],done:['已修完','st-done']};
+function cropStyle(c,file){
+  const [x,y,w,h]=c.crop,bx=w>=1?0:x/(1-w)*100,by=h>=1?0:y/(1-h)*100;
+  return `background-image:url('/fimg?f=${encodeURIComponent(file)}&px=700');background-size:${100/w}% ${100/h}%;background-position:${bx}% ${by}%`;
+}
+async function openVersions(id){
+  let el=$('#ver');if(!el){el=document.createElement('div');el.id='ver';document.body.appendChild(el);
+    el.addEventListener('click',e=>{if(e.target===el)el.style.display='none';});}
+  el.style.display='flex';el.innerHTML='<div class="verbox"><div class="sub">Loading…</div></div>';
+  let d;try{d=await api(`/api/versions?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(id)}`);}catch(e){toast(e.message);el.style.display='none';return;}
+  drawVersions(el,id,d);
+}
+function drawVersions(el,id,d){
+  const s=d.set,sel=JSON.parse(localStorage.getItem('pf_plats')||'["xhs","ig"]');
+  const cell=(r,pl)=>{const c=r.cells[pl.id];
+    const ar=pl.ratio?`aspect-ratio:${pl.ratio[0]}/${pl.ratio[1]}`:(r.msize?`aspect-ratio:${r.msize[0]}/${r.msize[1]}`:'aspect-ratio:3/4');
+    if(c.mode==='missing')return `<div class="vc miss" style="${ar}" data-p="${r.id}" data-pl="${pl.id}"><span>缺母版<br><small>export from Pixelmator to 03_Export</small></span></div>`;
+    const badge=c.mode==='crop'?(c.adjusted?'裁切 · 已调整':'自动裁切'):(c.chosen?'你选的文件':c.detected?'你的版本（按比例识别）':'母版原图');
+    const inner=c.mode==='crop'?`<div class="vcrop" style="${cropStyle(c,c.file)}"></div>`:`<img src="/fimg?f=${encodeURIComponent(c.file)}&px=700">`;
+    return `<div class="vc ${c.mode}" style="${ar}" data-p="${r.id}" data-pl="${pl.id}" title="Click: adjust crop · Right-click: choose your own file…">${inner}<span class="vb">${badge}</span></div>`;};
+  const allDone=d.rows.every(r=>r.state==='done');
+  el.innerHTML=`<div class="verbox">
+   <div class="bar-row"><b style="font-size:15px">🖼 ${esc(s.title||s.theme||'成图')}</b>
+    <span class="sub">${d.rows.filter(r=>r.state==='done').length}/${d.rows.length} 已修完</span>
+    <label class="sub" style="margin-left:auto">第 <input id="vno" value="${esc(s.post_no||'')}" placeholder="N" style="width:44px"> 篇</label>
+    <button id="vclose">Close</button></div>
+   ${d.magick?'':'<div class="sub" style="color:var(--edit)">ImageMagick not found – exports fall back to macOS sips (4:2:0, no ICC).</div>'}
+   <div id="vcard" class="vcard"></div>
+   <div class="vtable" style="grid-template-columns:150px repeat(${d.platforms.length},1fr)">
+    <div class="vh">母版 · Master</div>${d.platforms.map(pl=>`<label class="vh"><input type="checkbox" class="vpl" value="${pl.id}" ${sel.includes(pl.id)?'checked':''}> ${pl.name} <span class="sub">${pl.label}</span></label>`).join('')}
+    ${d.rows.map((r,i)=>`<div class="vm"><div class="vidx">${i+1}</div>${r.master?`<img src="/fimg?f=${encodeURIComponent(r.master)}&px=400">`:'<div class="vc miss"><span>—</span></div>'}
+      <div class="sub">${esc(r.stem)} · <span class="${STATE_LBL[r.state][1]}">${STATE_LBL[r.state][0]}</span></div></div>
+      ${d.platforms.map(pl=>cell(r,pl)).join('')}`).join('')}
+   </div>
+   <div class="sub" style="margin:4px 0 8px">Your own versions win: export a 3:4 / 4:5 version yourself into 03_Export (any name starting with the photo’s file name) and it is picked up automatically – or right-click a cell to choose a file. Otherwise PhotoFlow crops the master (click to adjust). Exports are full resolution, JPEG 97, 4:4:4, ICC kept.</div>
+   <div class="bar-row"><button id="vexport" class="primary">📤 导出到发布文件夹</button>
+    ${(s.exports||[]).length?`<button id="vopen">Open last export</button><span class="sub">last: ${esc((s.exports[s.exports.length-1].folder||'').split('/').slice(-1)[0])}</span>`:''}
+    ${allDone?'':'<span class="sub" style="color:var(--edit)">Some photos aren’t finished yet – they’ll be exported from what exists.</span>'}</div>
+  </div>`;
+  const reload=r=>{if(r)drawVersions(el,id,r);};
+  loadCard(el,id,d);
+  el.querySelector('#vclose').onclick=()=>{el.style.display='none';};
+  el.querySelectorAll('.vpl').forEach(c=>c.onchange=()=>localStorage.setItem('pf_plats',JSON.stringify([...el.querySelectorAll('.vpl:checked')].map(x=>x.value))));
+  el.querySelectorAll('.vc[data-pl]').forEach(c=>{
+    const row=d.rows.find(r=>r.id===c.dataset.p),pl=d.platforms.find(p=>p.id===c.dataset.pl),cc=row.cells[pl.id];
+    c.onclick=()=>{if(pl.ratio&&row.master)openCropper(row,pl,cc.mode==='crop'?cc.crop:null,crop=>api('/api/version',{name:PRJ.name,set:id,photo:row.id,platform:pl.id,mode:'crop',crop}).then(reload).catch(e=>toast(e.message)));};
+    c.oncontextmenu=e=>{e.preventDefault();pmenu(e,`${row.stem} · ${pl.name}`,[
+      ['选择我自己的文件…',()=>{toast('Choose the file in the dialog (it may open behind this window)');api('/api/version-choose',{name:PRJ.name,set:id,photo:row.id,platform:pl.id}).then(reload).catch(e=>toast(e.message));}],
+      ...(pl.ratio&&row.master?[['从母版裁切 · 调整裁切框',()=>c.onclick()],['恢复自动（识别你的版本 / 自动裁切）',()=>api('/api/version',{name:PRJ.name,set:id,photo:row.id,platform:pl.id,mode:'auto'}).then(reload).catch(e=>toast(e.message))]]:[]),
+      ...(cc.file?[null,['Show in Finder',()=>api('/api/open',{shoot:row.shoot,stem:row.stem,app:'finder',which:'auto'}).catch(()=>{})]]:[])]);};
+  });
+  el.querySelector('#vexport').onclick=async()=>{const b=el.querySelector('#vexport');const plats=[...el.querySelectorAll('.vpl:checked')].map(x=>x.value);
+    if(!plats.length){toast('Pick at least one platform');return;}
+    b.disabled=true;b.textContent='Exporting… (full resolution, may take a little while)';
+    try{if(plats.includes('xhs'))await prepareCards(id,d,m=>b.textContent=m);
+      b.textContent='Exporting photos…';
+      const r=await api('/api/export-set',{name:PRJ.name,set:id,platforms:plats,post_no:el.querySelector('#vno').value.trim()});
+      toast(`Exported ${r.files} files → ${r.folder}${r.missing.length?` · missing: ${r.missing.length}`:''}`,5000);
+      reload(await api(`/api/versions?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(id)}`));}
+    catch(e){toast(e.message);b.disabled=false;b.textContent='📤 导出到发布文件夹';}};
+  const vo=el.querySelector('#vopen');if(vo)vo.onclick=()=>api('/api/open-folder',{folder:s.exports[s.exports.length-1].folder}).catch(e=>toast(e.message));
+}
+function openCropper(row,pl,crop,save){
+  let el=$('#crp');if(!el){el=document.createElement('div');el.id='crp';document.body.appendChild(el);}
+  el.style.display='flex';
+  el.innerHTML=`<div class="crpbox"><div class="bar-row"><b>${esc(row.stem)} · ${pl.name} ${pl.label}</b><span class="sub">drag to move · drag the corner to resize</span>
+    <button id="crpreset" style="margin-left:auto">Centre</button><button id="crpcancel">Cancel</button><button id="crpsave" class="primary">Save crop</button></div>
+    <div class="crpstage"><img id="crpimg" src="/fimg?f=${encodeURIComponent(row.master)}&px=1400"><div id="crpbox"><i></i></div></div></div>`;
+  const img=el.querySelector('#crpimg'),box=el.querySelector('#crpbox'),W=row.msize[0],H=row.msize[1],want=pl.ratio[0]/pl.ratio[1];
+  const def=()=>{if(W/H>want){const w=H*want/W;return [(1-w)/2,0,w,1];}const h=W/want/H;return [0,(1-h)/2,1,h];};
+  let c=(crop||def()).slice();
+  const draw=()=>{const r=img.getBoundingClientRect(),pr=img.parentElement.getBoundingClientRect();
+    Object.assign(box.style,{left:(r.left-pr.left+c[0]*r.width)+'px',top:(r.top-pr.top+c[1]*r.height)+'px',width:c[2]*r.width+'px',height:c[3]*r.height+'px'});};
+  img.onload=draw;if(img.complete)draw();
+  const clamp=()=>{c[2]=Math.min(c[2],1);c[3]=c[2]*W/want/H;if(c[3]>1){c[3]=1;c[2]=H*want/W;}c[0]=Math.min(Math.max(c[0],0),1-c[2]);c[1]=Math.min(Math.max(c[1],0),1-c[3]);};
+  let drag=null;
+  box.onmousedown=e=>{e.preventDefault();drag={mode:e.target.tagName==='I'?'size':'move',x:e.clientX,y:e.clientY,c:c.slice()};};
+  const mm=e=>{if(!drag)return;const r=img.getBoundingClientRect(),dx=(e.clientX-drag.x)/r.width,dy=(e.clientY-drag.y)/r.height;
+    if(drag.mode==='move'){c[0]=drag.c[0]+dx;c[1]=drag.c[1]+dy;}else{c[2]=Math.max(0.1,drag.c[2]+dx);c[3]=c[2]*W/want/H;}clamp();draw();};
+  const mu=()=>{drag=null;};
+  window.addEventListener('mousemove',mm);window.addEventListener('mouseup',mu);
+  const close=()=>{el.style.display='none';window.removeEventListener('mousemove',mm);window.removeEventListener('mouseup',mu);};
+  el.querySelector('#crpcancel').onclick=close;
+  el.querySelector('#crpreset').onclick=()=>{c=def();draw();};
+  el.querySelector('#crpsave').onclick=()=>{close();save(c.map(v=>+v.toFixed(4)));};
+}
+/* ------------------------------------------------ cover & info card renderer (same code for preview and final) */
+function tfill(s,v){return String(s||'').replace(/\{(\w+)\}/g,(m,k)=>v[k]!=null?v[k]:'');}
+function loadImage(url){return new Promise((ok,no)=>{const i=new Image();i.decoding='async';i.onload=()=>ok(i);i.onerror=()=>no(new Error('image failed to load'));i.src=url;});}
+function wrapLines(ctx,text,maxW){
+  const out=[];String(text||'').split('\n').forEach(par=>{let line='';
+    for(const ch of [...par]){const t=line+ch;if(ctx.measureText(t).width>maxW&&line){out.push(line);line=ch.trimStart();}else line=t;}
+    out.push(line);});
+  return out;
+}
+// base: {img, sx, sy, sw, sh} – the photo area the cover is made from
+function coverCanvases(t,vars,img,isThreeFour){
+  const c=t.cover,BW=t.base_width,fam=t.font_family;
+  const draw=(cv,scale,shift)=>{const g=cv.getContext('2d');
+    const ov=c.overlay;if(ov&&ov.color){const y0=(ov.from||0)*cv.height,y1=(ov.to==null?0.4:ov.to)*cv.height;
+      const gr=g.createLinearGradient(0,y0,0,y1);gr.addColorStop(0,ov.color);gr.addColorStop(1,'rgba(0,0,0,0)');g.fillStyle=gr;g.fillRect(0,Math.min(y0,y1),cv.width,Math.abs(y1-y0));}
+    g.textBaseline='top';  /* layer y = top of the text (design px at base width) */
+    const sh=c.shadow||{};g.shadowColor=sh.color||'transparent';g.shadowBlur=(sh.blur||0)*scale;g.shadowOffsetY=(sh.dy||0)*scale;
+    for(const L of c.layers){const txt=tfill(L.text,vars).trim();if(!txt)continue;
+      const al=L.align||'center';g.textAlign=al;g.fillStyle=L.color||c.color||'#fff';g.globalAlpha=L.opacity==null?1:L.opacity;
+      g.font=`${L.weight||400} ${L.size*scale}px ${L.font||fam}`;if('letterSpacing' in g)g.letterSpacing=`${(L.letter_spacing||0)*scale}px`;
+      const x=L.x!=null?L.x*scale:al==='left'?80*scale:al==='right'?cv.width-80*scale:cv.width/2;
+      g.fillText(txt,x,(L.y-shift)*scale);}
+    g.globalAlpha=1;if('letterSpacing' in g)g.letterSpacing='0px';};
+  const W0=img.naturalWidth,H0=img.naturalHeight,out={};
+  if(isThreeFour){ // the photo already is 3:4 → it is the 3:4 cover; texts keep their place relative to the 9:16 design
+    const cv=document.createElement('canvas');cv.width=W0;cv.height=H0;cv.getContext('2d').drawImage(img,0,0);
+    out.clean=cv;const tx=document.createElement('canvas');tx.width=W0;tx.height=H0;tx.getContext('2d').drawImage(img,0,0);
+    draw(tx,W0/BW,c.xhs.top*BW*c.frame[1]/c.frame[0]);out.cover_3x4=tx;return out;}
+  const fr=c.frame[0]/c.frame[1];let sw=W0,sh=H0,sx=0,sy=0;
+  if(W0/H0>fr){sw=Math.round(H0*fr);sx=Math.round((W0-sw)/2);}else{sh=Math.round(W0/fr);sy=Math.round((H0-sh)/2);}
+  const nine=document.createElement('canvas');nine.width=sw;nine.height=sh;nine.getContext('2d').drawImage(img,sx,sy,sw,sh,0,0,sw,sh);
+  const r=c.xhs.ratio,cw=sw,ch=Math.round(sw*r[1]/r[0]),cy=Math.round(c.xhs.top*sh);
+  const clean=document.createElement('canvas');clean.width=cw;clean.height=ch;clean.getContext('2d').drawImage(nine,0,cy,cw,ch,0,0,cw,ch);
+  draw(nine,sw/BW,0);out.cover_9x16=nine;
+  const t34=document.createElement('canvas');t34.width=cw;t34.height=ch;t34.getContext('2d').drawImage(nine,0,cy,cw,ch,0,0,cw,ch);
+  out.cover_3x4=t34;out.clean=clean;return out;
+}
+function infoCanvas(t,vars,sections,clean){
+  const I=t.info,BW=t.base_width,fam=t.font_family,W=clean.width,H=clean.height;
+  const cv=document.createElement('canvas');cv.width=W;cv.height=H;const g=cv.getContext('2d');
+  const bg=I.background,k=W/BW;
+  g.filter=`blur(${bg.blur*W/bg.blur_ref_width}px) brightness(${bg.brightness})`;
+  const m=0.06;g.drawImage(clean,-W*m,-H*m,W*(1+2*m),H*(1+2*m));g.filter='none';
+  g.fillStyle=bg.overlay;g.fillRect(0,0,W,H);
+  const col=x=>x==='accent'?I.accent:x==='dim'?I.dim:x||I.color;
+  const footTop=H-I.footer.from_bottom*k;
+  let sc=I.scale;
+  const layout=(paint)=>{const s=k*sc,L=I.left*k,maxW=W-2*L;let y=I.top*k;g.textAlign='left';g.textBaseline='top';
+    g.font=`${I.header.weight} ${I.header.size*s}px ${fam}`;g.fillStyle=I.accent;if(paint)g.fillText(tfill(I.header.text,vars),L,y);
+    y+=I.title.gap*s;g.font=`${I.title.weight} ${I.title.size*s}px ${fam}`;g.fillStyle=I.color;
+    const tl=wrapLines(g,tfill(I.title.text,vars),maxW);tl.forEach((ln,i)=>{if(paint)g.fillText(ln,L,y+i*I.title.size*s*1.25);});
+    y+=(tl.length-1)*I.title.size*s*1.25+I.divider_gap*s;
+    if(paint){g.fillStyle='rgba(255,255,255,0.35)';g.fillRect(L,y,maxW,Math.max(1,2*s));}
+    y+=I.body_gap*s;
+    for(const name of I.sections){const body=(sections[name]||'').trim();if(!body)continue;
+      g.font=`${I.label.weight} ${I.label.size*s}px ${fam}`;g.fillStyle=I.color;if(paint)g.fillText(name,L,y);y+=I.label.size*s*1.45;
+      g.font=`${I.body.weight} ${I.body.size*s}px ${fam}`;
+      for(const raw of body.split('\n')){const hi=/^[!！★]/.test(raw),txt=hi?raw.replace(/^[!！★]\s*/,''):raw;
+        g.fillStyle=hi?I.accent:I.dim;
+        for(const ln of wrapLines(g,txt,maxW)){if(paint)g.fillText(ln,L,y);y+=I.body.size*s*I.body.line;}}
+      y+=I.section_gap*s;}
+    return y;};
+  for(let i=0;i<14&&layout(false)>footTop-30*k;i++)sc*=0.95;   // too much text → smaller, never cut
+  layout(true);
+  g.textAlign='center';g.textBaseline='top';g.fillStyle=I.dim;
+  I.footer.lines.forEach((ln,i)=>{g.font=`${i?300:400} ${I.footer.size*k*(i?0.85:1)}px ${fam}`;g.fillText(tfill(ln,vars),W/2,footTop+i*I.footer.size*k*1.7);});
+  return cv;
+}
+async function renderCards(card,rowsById,full){
+  const t=card.template,c=card.content,vars={no:c.no||'N',subtitle:c.subtitle||'',card_title:c.card_title||'',project:card.project,
+    title:card.set_title||'',theme:card.set_theme||''};
+  const row=rowsById[c.cover_photo]||Object.values(rowsById)[0];
+  if(!row)throw new Error('No photo for the cover');
+  const x=row.cells.xhs,own=x&&x.mode==='file'&&x.size&&Math.abs(x.size[0]/x.size[1]-0.75)<0.01;
+  const src=own?x.file:row.master;if(!src)throw new Error('The cover photo has no master yet – export it from Pixelmator first');
+  const img=await loadImage(full?`/ffull?f=${encodeURIComponent(src)}`:`/fimg?f=${encodeURIComponent(src)}&px=1000`);
+  const cov=t.cover.enabled?coverCanvases(t,vars,img,own):{clean:null};
+  if(!cov.clean){const cv=document.createElement('canvas');cv.width=img.naturalWidth;cv.height=Math.round(img.naturalWidth*4/3);
+    cv.getContext('2d').drawImage(img,0,Math.max(0,(img.naturalHeight-cv.height)/2),cv.width,cv.height,0,0,cv.width,cv.height);cov.clean=cv;}
+  const out={};if(t.cover.enabled){if(cov.cover_9x16)out.cover_9x16=cov.cover_9x16;out.cover_3x4=cov.cover_3x4;}
+  if(t.info.enabled)out.info_3x4=infoCanvas(t,vars,c.sections||{},cov.clean);
+  return out;
+}
+/* ------------------------------------------------ 成图: cover & info card panel */
+let CARD=null,CARDT=null;
+async function loadCard(el,id,d){
+  const box=el.querySelector('#vcard');if(!box)return;
+  try{CARD=await api(`/api/cardinfo?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(id)}`);}catch(e){box.innerHTML=`<div class="sub">${esc(e.message)}</div>`;return;}
+  const c=CARD.content,t=CARD.template;
+  box.innerHTML=`<div class="vcform">
+     <div class="bar-row"><b>封面 &amp; 信息卡</b><span class="sub">小红书 only · design = project template (⚙️ 设置)</span></div>
+     <label class="sub"><input type="checkbox" id="cc_on" ${t.cover.enabled?'checked':''}> 带字封面</label>
+     <label class="sub"><input type="checkbox" id="ci_on" ${t.info.enabled?'checked':''}> 信息卡（最后一张）</label>
+     <div class="fl">封面照片 <select id="c_photo">${d.rows.map((r,i)=>`<option value="${esc(r.id)}" ${r.id===c.cover_photo?'selected':''}>${i+1}. ${esc(r.stem)}${r.master?'':' (no master yet)'}</option>`).join('')}</select></div>
+     <div class="fl">副标题 <input id="c_sub" value="${esc(c.subtitle||'')}" placeholder="这篇的情绪，一句话"></div>
+     <div class="fl">卡片标题 <input id="c_title" value="${esc(c.card_title||'')}" placeholder="地名+场景 · 拍摄信息"></div>
+     ${t.info.sections.map(k=>`<div class="fl">${esc(k)}<textarea data-sec="${esc(k)}" rows="${k==='器材'?4:3}" placeholder="${k==='时间'?'日落 16:31 · 最佳 16:50–17:05\n! 一句关键提示（! 开头 = 强调色）':''}">${esc((c.sections||{})[k]||'')}</textarea></div>`).join('')}
+     <div class="sub">器材 comes from the photos’ EXIF – nothing is made up. Lines starting with ! use the accent colour.</div>
+   </div>
+   <div class="vcprev"><div class="sub" id="cprevmsg">Rendering preview…</div><div id="cprev"></div></div>`;
+  const rowsById=Object.fromEntries(d.rows.map(r=>[r.id,r]));
+  const read=()=>{c.no=el.querySelector('#vno').value.trim();c.subtitle=box.querySelector('#c_sub').value;c.card_title=box.querySelector('#c_title').value;
+    c.cover_photo=box.querySelector('#c_photo').value;c.sections={};box.querySelectorAll('[data-sec]').forEach(x=>c.sections[x.dataset.sec]=x.value);
+    t.cover.enabled=box.querySelector('#cc_on').checked;t.info.enabled=box.querySelector('#ci_on').checked;};
+  const preview=async()=>{read();const msg=box.querySelector('#cprevmsg');
+    try{const out=await renderCards(CARD,rowsById,false);
+      box.querySelector('#cprev').innerHTML='';
+      for(const [k,cv] of Object.entries(out)){const im=document.createElement('img');im.src=cv.toDataURL('image/jpeg',0.85);im.title=k;box.querySelector('#cprev').appendChild(im);}
+      msg.textContent='Preview (low-res). Export renders at full resolution.';}
+    catch(e){msg.textContent='⚠ '+e.message;}};
+  const changed=()=>{clearTimeout(CARDT);CARDT=setTimeout(()=>{preview();saveCard(id,false);},500);};
+  box.querySelectorAll('input,textarea,select').forEach(x=>x.addEventListener(x.type==='checkbox'||x.tagName==='SELECT'?'change':'input',changed));
+  el.querySelector('#vno').addEventListener('input',changed);
+  preview();
+}
+function saveCard(id,withTemplate){if(!CARD)return Promise.resolve();
+  return api('/api/card-save',{name:PRJ.name,set:id,content:CARD.content,template:CARD.template}).catch(e=>toast(e.message));}
+async function prepareCards(id,d,status){
+  if(!CARD||!(CARD.template.cover.enabled||CARD.template.info.enabled))return;
+  await saveCard(id,true);
+  status('Rendering cover & info card at full resolution…');
+  const out=await renderCards(CARD,Object.fromEntries(d.rows.map(r=>[r.id,r])),true);
+  for(const [kind,cv] of Object.entries(out)){
+    status(`Saving ${kind.replace('_',' ')}…`);
+    const blob=await new Promise(ok=>cv.toBlob(ok,'image/png'));
+    const r=await fetch(`/api/render-upload?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(id)}&kind=${kind}`,{method:'POST',body:blob});
+    if(!r.ok)throw new Error((await r.json()).error||'upload failed');
+  }
+}
+/* ------------------------------------------------ ⚙️ 设置: 🎨 template chat + live preview */
+let TPL=null;
+async function loadTemplatePanel(){
+  const box=$('#tplpanel');if(!box||!PRJ)return;
+  try{TPL=await api('/api/template?name='+encodeURIComponent(PRJ.name));}catch(e){box.innerHTML=`<div class="sub">${esc(e.message)}</div>`;return;}
+  const busy=AIJOB&&AIJOB.mode==='template';
+  box.innerHTML=`<div class="tplchat">
+     <div class="bar-row"><b>🎨 封面 &amp; 信息卡模板</b><span class="sub">${TPL.custom?'customised for this project':'default template'}</span></div>
+     <div class="msgs">${TPL.chat.length?TPL.chat.map(m=>`<div class="msg ${m.role}">${esc(m.text)}${m.cost?`<span class="sub"> · $${m.cost.toFixed(3)}</span>`:''}</div>`).join(''):'<div class="sub">Tell the assistant how this project’s cover and info card should look – it edits the template, and the preview on the right updates. Every change is saved as a version you can go back to.</div>'}
+       ${busy?'<div class="msg ai"><span class="spin sm"></span> 正在修改模板…</div>':''}</div>
+     <textarea id="tplmsg" rows="3" placeholder="例：副标题再小一点、往下挪 40；封面顶部加一层淡淡的黑色渐变让字更清楚；信息卡背景再暗一点；新项目改成左上角大号编号的杂志风"></textarea>
+     <div class="bar-row"><button id="tplsend" class="primary" ${busy?'disabled':''}>发送 · Send</button><span class="sub">AI, about a cent per message</span></div>
+     <details><summary class="sub">Versions (${TPL.history.length})</summary>
+       ${TPL.history.map(h=>`<div class="prow"><span class="sub">${new Date(h.time*1000).toLocaleString()}</span><span>${esc(h.note||'')}</span><button data-restore="${h.i}">Restore</button></div>`).join('')||'<div class="sub">No earlier versions yet.</div>'}
+       <div class="bar-row" style="margin-top:6px"><button id="tplreset">Reset to the default template</button></div></details>
+     <details><summary class="sub">JSON (advanced)</summary><textarea id="tpljson" rows="14" spellcheck="false">${esc(JSON.stringify(TPL.template,null,1))}</textarea>
+       <button id="tplsavejson">Save JSON</button></details>
+   </div>
+   <div class="tplprev"><div class="sub" id="tplprevmsg">${TPL.sample?'Rendering preview…':'No finished photo yet – export one photo of any set from Pixelmator to see a preview.'}</div><div id="tplimgs"></div></div>`;
+  const setT=b=>api('/api/template-set',Object.assign({name:PRJ.name},b)).then(()=>{toast('Template saved');loadTemplatePanel();}).catch(e=>toast(e.message));
+  box.querySelector('#tplsend').onclick=()=>{const m=box.querySelector('#tplmsg').value.trim();if(!m)return;
+    api('/api/template-chat',{name:PRJ.name,message:m}).then(a=>{watchJob(a);aiPoll();loadTemplatePanel();}).catch(e=>toast(e.message));};
+  box.querySelectorAll('[data-restore]').forEach(b=>b.onclick=()=>setT({restore:+b.dataset.restore}));
+  box.querySelector('#tplreset').onclick=()=>{if(confirm('Go back to the default template? (the current one stays in Versions)'))setT({reset:true});};
+  box.querySelector('#tplsavejson').onclick=()=>{let t;try{t=JSON.parse(box.querySelector('#tpljson').value);}catch(e){toast('Not valid JSON: '+e.message);return;}setT({template:t});};
+  if(TPL.sample)previewTemplate(box);
+}
+async function previewTemplate(box){
+  const msg=box.querySelector('#tplprevmsg');
+  try{
+    const [d,ci]=await Promise.all([api(`/api/versions?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(TPL.sample)}`),
+                                    api(`/api/cardinfo?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(TPL.sample)}`)]);
+    const c=JSON.parse(JSON.stringify(ci.content)),S=c.sections||{};
+    // sample text for empty fields – preview only, nothing is saved
+    c.no=c.no||'14';c.subtitle=c.subtitle||'（示例）这一篇的情绪，一句话';c.card_title=c.card_title||'（示例）鹄沼海岸 · 拍摄信息';
+    if(!d.rows.some(r=>r.id===c.cover_photo&&r.master))c.cover_photo=(d.rows.find(r=>r.master)||{}).id;
+    TPL.template.info.sections.forEach(k=>{if(!S[k])S[k]=k==='时间'?'（示例）日落 16:31 · 最佳 16:45–17:10\n! （示例）一句关键提示':`（示例）${k}…`;});
+    c.sections=S;
+    const out=await renderCards({template:TPL.template,content:c,project:TPL.project,set_title:ci.set_title,set_theme:ci.set_theme},
+                                Object.fromEntries(d.rows.map(r=>[r.id,r])),false);
+    const imgs=box.querySelector('#tplimgs');imgs.innerHTML='';
+    for(const [k,cv] of Object.entries(out)){const im=document.createElement('img');im.src=cv.toDataURL('image/jpeg',0.85);im.title=k;imgs.appendChild(im);}
+    msg.textContent='Preview with sample text (your real text is filled in per post in 🖼 成图).';
+  }catch(e){msg.textContent='⚠ '+e.message;}
+}
+function pickPost(P,pid){
+  if(!P.posted.length){postPhotos(P.name,[pid],()=>openProject(P.name));return;}
+  const list=P.posted.slice(0,15).map((x,i)=>`${i+1}. ${x.title||x.url||'(untitled)'} (${new Date(x.time*1000).toLocaleDateString()})`).join('\n');
+  const n=prompt('Add to which post? Enter the number:\n'+list,'1');const x=P.posted[(+n||0)-1];if(!x)return;
+  api('/api/project',{name:P.name,merge_into:x.time,ids:[pid]}).then(()=>{toast('Added to post');openProject(P.name);}).catch(e=>toast(e.message));}
+function sug(s,kind){
+  const has=!!(s.caption||s.title);
+  const cap=`${s.title||''}\n\n${s.caption||''}\n\n${(s.tags||[]).join(' ')}`;
+  const tagline=p=>p.tags&&p.tags.length?`<div class="sub">${p.tags.map(esc).join(' · ')}</div>`:'';
+  const btns=kind==='roll'
+    ?`<button class="like primary">✅ 满意 · 待修图发布</button><button class="dislike">👎 Not this</button>`
+    :kind==='trash'
+    ?`<button class="restore primary">↩︎ 恢复 · Restore</button>${has?'<button class="copy">Copy text</button>':''}${s.paid?'<span class="sub" style="align-self:center">🧠 AI-made · kept forever</span>':'<button class="purge">Delete forever</button>'}`
+    :kind==='ai'
+    ?`<button class="queue primary">✅ 满意 · 待修图发布</button>${has?'<button class="copy">Copy text</button>':''}<button class="trash" title="Move to the bin – you can restore it later">🗑 移到回收站</button>`
+    :kind==='ready'
+    ?`<button class="vers primary">🛠 版本与导出</button>${has?'<button class="copy">Copy text</button>':'<button class="write">✍️ Write caption (AI)</button>'}<button class="post">Mark as posted</button><button class="toqueued" title="Back to 待修图发布">↩︎ 待修图</button>`
+    :`${(()=>{const st=Object.values(s.edit_state||{}),n=st.filter(x=>x==='done').length;return st.length?`<button class="toready${n===st.length?' primary':''}" title="${n}/${st.length} edited">🖼 进入成图 · ${n}/${st.length}</button>`:'';})()}${has?'<button class="copy">Copy text</button>':'<button class="write">✍️ Write caption (AI)</button>'}<button class="post">Mark as posted</button><button class="unqueue" title="Shuffle sets go back to 🎲; AI sets go back to 🧠 AI 推荐">Move out</button><button class="trash" title="Move to the bin – you can restore it later">🗑</button>`;
+  const edit=kind==='trash'?'':`<button class="fill" title="Keep your photos and fill the set back up with matching ones (free). Again = new picks.">🔁 补全</button><button class="addp" title="Pick photos to add (free)">➕ 加照片</button><button class="aifill" title="Tell AI your idea; it looks at your photos and fills the set (a few cents)">🧠 AI 补全</button>`;
+  return `<div class="sug${kind==='roll'?' roll':''}" data-id="${s.id}" data-kind="${kind}">
+   <div class="simgs">${s.photos.map((p,i)=>`<figure draggable="${kind==='trash'?'false':'true'}" data-pid="${esc(p.id)}"><div class="fw"><img draggable="false" loading="lazy" data-sh="${esc(p.shoot)}" data-st="${esc(p.stem)}" data-id="${esc(p.id)}" src="${pthumb(p,'preview')}" title="Click: view this set large · Right-click: more"><button class="rm" data-rm="${esc(p.id)}" title="Remove from this set">✕</button>${s.edit_state&&s.edit_state[p.id]?`<span class="est ${STATE_LBL[s.edit_state[p.id]][1]}">${STATE_LBL[s.edit_state[p.id]][0]}</span>`:''}${p.auto?`<button class="pin" data-pin="${esc(p.id)}" title="Added by 补全 – click to keep it when you 补全 again">补 · 📌 keep</button>`:''}</div><figcaption><b>${i+1}</b> ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${p.picked?' · <span style="color:var(--pick)">picked</span>':''} · ${p.score}/10${p.role?' · '+esc(p.role):''}</span>${p.subject&&kind==='roll'?`<div>${esc(p.subject)}</div>`:''}${kind==='roll'?tagline(p):''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</figcaption></figure>`).join('')}</div>
+   <div class="stxt"><div class="theme">${kind==='roll'?(s.mode==='contrast'?'🎲 对比 · ':'🎲 ')+'':''}${esc(s.theme||'')}</div>${s.removed?`<div class="sub" style="color:var(--edit)">${s.removed} photo${s.removed>1?'s':''} already posted – removed from this set</div>`:''}<div class="sub">${esc(s.why||'')}</div>
+    ${has?`<div class="cap">${esc(cap)}</div>`:''}
+    <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">${btns}</div>
+    <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">${edit}</div></div>
+  </div>`;
+}
+function row(s){
+  const p=Math.max(s.picked,1),w=v=>(100*v/p).toFixed(2)+'%';
+  const exp=s.exported,ed=s.edited-s.exported,wk=s.in_working-s.edited,pd=s.pending;
+  return `<div class="row" data-n="${esc(s.name)}">
+   <div><div class="nm">${esc(s.name)}</div><div class="sub">${s.date} · ${s.total} photos${s.videos?` · ${s.videos} video${s.videos>1?'s':''}${s.videos_picked?` (${s.videos_picked} picked)`:''}`:''}${s.rejected?` · ${s.rejected} rejected`:''}${s.crop_notes?` · ${s.crop_notes} crop note${s.crop_notes>1?'s':''}`:''}</div></div>
+   <div><div class="pipe"><span><b>${s.picked}</b> picked</span><span class="ar">→</span><span><b>${s.in_working}</b> in Working</span><span class="ar">→</span><span><b>${s.edited}</b> edited</span><span class="ar">→</span><span><b>${s.exported}</b> exported</span></div>
+   <div class="bar">${s.picked?`<i style="width:${w(exp)};background:var(--exp)"></i><i style="width:${w(ed)};background:var(--edit)"></i><i style="width:${w(wk)};background:#cfcfcf"></i><i style="width:${w(pd)};background:var(--pick)"></i>`:''}</div></div>
+   <span class="pill st-${s.status}">${STATUS[s.status]}${s.manual_done?' ✓':''}</span>
+   <div style="display:flex;gap:6px;justify-content:flex-end">${s.working_dirs.length?'<button data-w="working">Working</button>':''}${s.edited_dirs.length?'<button data-w="edited">Edited</button>':''}</div>
+  </div>`;
+}
+
+/* ------------------------------------------------ shoot / culling */
+let S=null,vis=[],cur=0,prevCur=-1,mode='loupe',filt='all',auto=true,shownStem=null;
+const P=()=>S&&vis.length?S.photos[vis[cur]]:null;
+const url=(stem,size)=>`/img?shoot=${encodeURIComponent(S.name)}&stem=${encodeURIComponent(stem)}&size=${size}`;
+function applyFilter(){vis=[];S.photos.forEach((p,i)=>{if(filt==='all'||(filt==='videos'&&p.video)||(filt==='picked'&&p.picked)||(filt==='unmarked'&&!p.picked&&!p.rejected)||(filt==='rejected'&&p.rejected)||(filt==='crop'&&p.boxes&&p.boxes.length)||(filt==='toedit'&&p.in_working&&!p.edited&&!p.exported))vis.push(i);});}
+async function openShoot(name,keepStem){
+  view='shoot';
+  try{S=await api('/api/shoot?name='+encodeURIComponent(name));}catch(e){toast(e.message);location.hash='#/';return;}
+  applyFilter();
+  if(keepStem){cur=Math.max(0,vis.findIndex(i=>S.photos[i].stem===keepStem));}
+  else{cur=vis.findIndex(i=>!S.photos[i].picked&&!S.photos[i].rejected);if(cur<0)cur=0;}
+  renderShoot();
+}
+function renderShoot(){
+  const F=[['all','All'],['unmarked','Unmarked'],['picked','Picked'],['rejected','Rejected'],['crop','Crop notes'],['toedit','To edit']];
+  if(S.photos.some(p=>p.video))F.push(['videos','Videos']);
+  app.innerHTML=`<div class="shoot">
+   <div class="top">
+    <button id="back">← Shoots</button><span class="title">${esc(S.name)}</span><span class="stats" id="stats"></span>
+    <div class="seg" id="filt">${F.map(([k,l])=>`<button data-f="${k}" class="${filt===k?'on':''}">${l}</button>`).join('')}</div>
+    <span class="spacer"></span>
+    <button id="copyBtn" class="primary"></button>
+    <button data-w="import" title="Open in Finder">Import</button>
+    <button data-w="working" title="Open in Finder" ${S.working_dirs.length?'':'disabled'}>Working</button>
+    <button data-w="edited" ${S.edited_dirs.length?'':'disabled'}>Edited</button>
+    <button id="doneBtn"></button>
+   </div>
+   <div class="stage" id="stage"><img id="big" alt=""><video id="vid" playsinline controls preload="auto"></video><div id="ov"></div><div class="empty" id="empty"></div></div><div id="tl"></div><div id="ctx"></div><div class="modepill" id="modepill">CROP NOTE MODE — drag a box · B to exit</div>
+   <div class="hud" id="hud"></div><div class="flag" id="flag"></div>
+   <div id="vsum"></div>
+   <div id="thumbs" class="${mode==='grid'?'grid':'strip'}"></div>
+   <div class="keys"><span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move</span><span><kbd>Space</kbd>/<kbd>F</kbd> pick</span><span><kbd>X</kbd> reject</span><span><kbd>C</kbd> unmark</span><span><kbd>E</kbd>/<kbd>Q</kbd> zoom</span><span><kbd>Z</kbd> fit↔100%</span><span><kbd>1</kbd>–<kbd>4</kbd> fit/50/100/200%</span><span><kbd>⇧</kbd><kbd>WASD</kbd> pan</span><span><kbd>B</kbd> crop note · <kbd>V</kbd> clear</span><span><kbd>T</kbd> history</span><span><kbd>Tab</kbd> open in editor</span><span>video: <kbd>Space</kbd> play · <kbd>Q</kbd>/<kbd>E</kbd> ∓3s · <kbd>⇧</kbd><kbd>Q</kbd>/<kbd>E</kbd> frame · <kbd>1</kbd>–<kbd>4</kbd> jump</span><span><kbd>G</kbd> grid</span><span><kbd>Esc</kbd> back</span><span><kbd>R</kbd> auto: <b id="autoS"></b></span></div>
+  </div>`;
+  $('#back').onclick=()=>location.hash='#/';
+  $('#filt').onclick=e=>{const b=e.target.closest('button');if(!b)return;const stem=P()&&P().stem;filt=b.dataset.f;applyFilter();cur=Math.max(0,vis.findIndex(i=>S.photos[i].stem===stem));renderShoot();};
+  app.querySelectorAll('.top [data-w]').forEach(b=>b.onclick=()=>api('/api/reveal',{shoot:S.name,which:b.dataset.w}).catch(e=>toast(e.message)));
+  $('#copyBtn').onclick=copyPicks;
+  $('#doneBtn').onclick=toggleDone;
+  setupZoom();setupVideo();shownStem=null;drawMode=false;drawing=null;
+  buildThumbs();layoutFloat();updateHeader();show();queueVideos();
+  $('#stage').oncontextmenu=e=>{if(P())showCtx(e);};
+  $('#thumbs').oncontextmenu=e=>{const th=e.target.closest('.th');if(!th)return;e.preventDefault();go(+th.dataset.pos);showCtx(e);};
+}
+function layoutFloat(){
+  const st=$('#stage').getBoundingClientRect();
+  $('#hud').style.top=(st.bottom-34)+'px';$('#flag').style.top=(st.top+12)+'px';$('#modepill').style.top=(st.top+12)+'px';$('#tl').style.top=(st.top+46)+'px';
+  $('#hud').style.display=$('#flag').style.display=mode==='grid'?'none':'';
+  $('#stage').style.display=mode==='grid'?'none':'';
+}
+window.addEventListener('resize',()=>{if(view==='shoot'){layoutFloat();refit();}});
+function buildThumbs(){
+  const t=$('#thumbs');
+  t.innerHTML=vis.map((i,pos)=>{const p=S.photos[i];
+    if(p.video)return `<div class="th video" data-pos="${pos}"><div class="ph">▶</div><img loading="lazy" decoding="async" ${p.has_poster?`src="${vimg(p,'poster')}"`:'style="display:none"'}><div class="scrub"></div><div class="badges"></div><span class="dur">▶ ${fmtDur(p.meta.dur)}</span><div class="nm">${esc(p.stem)}</div></div>`;
+    return `<div class="th" data-pos="${pos}"><img loading="lazy" decoding="async" src="${url(p.stem,'thumb')}"><div class="badges"></div><div class="nm">${esc(p.stem)}</div></div>`;}).join('');
+  for(let pos=0;pos<vis.length;pos++)updateThumb(pos);
+  t.onclick=e=>{const th=e.target.closest('.th');if(!th)return;go(+th.dataset.pos);};
+  /* hover-scrub: move the mouse across a video thumbnail to skim its 8 summary frames */
+  let scrubEl=null;const unscrub=()=>{if(scrubEl){scrubEl.style.display='none';scrubEl=null;}};
+  t.onmousemove=e=>{const th=e.target.closest('.th.video');if(!th){unscrub();return;}
+    const p=S.photos[vis[+th.dataset.pos]];if(!p||!p.has_strip){unscrub();return;}
+    const sc=th.querySelector('.scrub');if(scrubEl!==sc)unscrub();scrubEl=sc;
+    const r=th.getBoundingClientRect(),i=Math.max(0,Math.min(7,Math.floor((e.clientX-r.left)/r.width*8)));
+    sc.style.backgroundImage=`url("${vimg(p,'strip')}")`;sc.style.backgroundPosition=`${i/7*100}% 0`;sc.style.display='block';};
+  t.onmouseleave=unscrub;
+  t.ondblclick=e=>{if(mode==='grid'&&e.target.closest('.th'))setMode('loupe');};
+  prevCur=-1;
+}
+function badges(p){let b='';
+  const x=n=>n>1?' ×'+n:'';
+  if(p.exported)b+=`<span class="b-exp">EXP${x(p.exports)}</span>`;
+  if(p.edited)b+=`<span class="b-edit">EDIT${x(p.edits)}</span>`;
+  if(p.exported||p.edited);else if(p.in_working)b+='<span class="b-work">WORK</span>';
+  else if(p.picked)b+='<span class="b-pick">PICK</span>';
+  if(p.video&&!p.picked&&!p.exported)b+='<span class="b-vid">VIDEO</span>';
+  if(p.rejected)b+='<span class="b-rej">✕</span>';
+  if(p.boxes&&p.boxes.length)b+='<span class="b-crop">CROP</span>';return b;}
+function updateThumb(pos){const el=$('#thumbs').children[pos];if(!el)return;const p=S.photos[vis[pos]];
+  el.className='th'+(p.video?' video':'')+(pos===cur?' cur':'')+(p.picked?' picked':'')+(p.rejected?' rejected':'');el.querySelector('.badges').innerHTML=badges(p);}
+function updateHeader(){
+  let pk=0,rj=0,pend=0;S.photos.forEach(p=>{if(p.picked)pk++;if(p.rejected)rj++;if(p.picked&&!p.in_working&&!p.video)pend++;});
+  const left=S.photos.length-pk-rj;
+  $('#stats').innerHTML=`<b>${S.photos.length}</b> · <b style="color:var(--pick)">${pk}</b> picked · <b style="color:var(--rej)">${rj}</b> rej · <b>${left}</b> left`;
+  const b=$('#copyBtn');b.textContent=pend?`Copy ${pend} → Working`:'Nothing to copy';b.disabled=!pend;
+  $('#doneBtn').textContent=S.manual_done?'Reopen':'Mark done';
+  $('#autoS').textContent=auto?'on':'off';
+}
+function show(){
+  const big=$('#big'),p=P();
+  if(!p){big.style.display='none';stopVideo();renderVsum();$('#empty').textContent='No photos in this view.';$('#hud').textContent='';$('#flag').textContent='';$('#flag').style.background='none';shownStem=null;return;}
+  $('#empty').textContent='';big.style.display=p.video?'none':'';
+  if(p.stem!==shownStem){shownStem=p.stem;loadPhoto(p);if(tlOpen)loadTimeline();}
+  drawBoxes();
+  updateHud();
+  const f=$('#flag');
+  const [txt,bg]=p.exported?['EXPORTED','var(--exp)']:p.edited?['EDITED','var(--edit)']:p.in_working?['IN WORKING','#e6e6e6']:p.picked?['PICKED','var(--pick)']:p.rejected?['REJECTED','var(--rej)']:['',''];
+  f.textContent=txt;f.style.background=bg||'none';f.style.color='#000';
+  if(prevCur>=0&&prevCur!==cur)updateThumb(prevCur);updateThumb(cur);prevCur=cur;
+  const el=$('#thumbs').children[cur];if(el)el.scrollIntoView({block:'nearest',inline:'center'});
+  [1,2,-1].forEach(d=>{const q=vis[cur+d];if(q!==undefined&&!S.photos[q].video)(new Image()).src=url(S.photos[q].stem,'preview');});
+  if(p.video&&needGen(p)){const i=VQ.indexOf(p);if(i>0)VQ.splice(i,1);if(i!==0)VQ.unshift(p);vWork();}
+}
+function updateHud(){const p=P();if(!p)return;
+  if(p.video){const m=p.meta||{};$('#hud').textContent=`${cur+1} / ${vis.length}   ${p.stem}   ${p.exts.join('')}   ${fmtDur(m.dur)}   ${resLabel(m)}${m.fps?' '+Math.round(m.fps)+'p':''}`;return;}
+  const pct=Z.fullW?Math.round(Z.w/Z.fullW*100)+'%':(Z.loading?'loading…':'');
+  const lin=(p.edits?`   edited ${p.edits}×`:'')+(p.exports?`   exported ${p.exports}×`:'');
+  $('#hud').textContent=`${cur+1} / ${vis.length}   ${p.stem}   ${p.exts.join(' + ')}${lin}   ${Z.fit?'Fit':'Zoom'}${pct&&!Z.fit?' '+pct:''}`;}
+function go(pos){if(!vis.length)return;cur=Math.max(0,Math.min(vis.length-1,pos));show();}
+function setMode(m){mode=m;$('#thumbs').className=m==='grid'?'grid':'strip';if(m==='grid')$('#vid').pause();layoutFloat();show();renderVsum();refit();loadTimeline();}
+function gridCols(){const t=$('#thumbs'),c=t.children[0];if(!c)return 1;return Math.max(1,Math.round((t.clientWidth-24)/(c.offsetWidth+8)));}
+async function mark(action){
+  const p=P();if(!p)return;
+  if(p.in_working){toast('Already copied to Working — remove it there in Finder if you changed your mind.');return;}
+  let a=action;
+  if(action==='pick'&&p.picked)a='clear';
+  if(action==='reject'&&p.rejected)a='clear';
+  p.picked=a==='pick';p.rejected=a==='reject';
+  updateThumb(cur);updateHeader();show();
+  api('/api/mark',{shoot:S.name,stems:[p.stem],action:a}).catch(e=>toast('Not saved: '+e.message));
+  if(auto&&a!=='clear'&&cur<vis.length-1)setTimeout(()=>go(cur+1),120);
+}
+/* ---- zoom: wheel / pinch / keys, drag to pan, zoom kept while browsing ---- */
+const Z={w:0,h:0,x:0,y:0,ar:1.5,fit:true,fullW:0,fullH:0,loading:false,token:0,keep:null,pending:null};
+const stageR=()=>$('#stage').getBoundingClientRect();
+function fitDims(){const r=stageR();let w=r.width,h=w/Z.ar;if(h>r.height){h=r.height;w=h*Z.ar;}return{w,h};}
+function applyZ(){const b=$('#big'),o=$('#ov');b.style.width=o.style.width=Z.w+'px';b.style.height=o.style.height=Z.h+'px';b.style.transform=o.style.transform=`translate(${Z.x}px,${Z.y}px)`;
+  $('#stage').classList.toggle('zoomed',!Z.fit);updateHud();}
+function clampZ(){const r=stageR();
+  Z.x=Z.w<=r.width?(r.width-Z.w)/2:Math.min(0,Math.max(r.width-Z.w,Z.x));
+  Z.y=Z.h<=r.height?(r.height-Z.h)/2:Math.min(0,Math.max(r.height-Z.h,Z.y));}
+function setFit(){const f=fitDims();Z.w=f.w;Z.h=f.h;Z.fit=true;clampZ();applyZ();}
+function refit(){if(!$('#big'))return;if(Z.fit)setFit();else{clampZ();applyZ();}}
+function zoomTo(w,ax,ay){
+  if(isV())return;
+  const r=stageR();if(ax==null){ax=r.width/2;ay=r.height/2;}
+  const f=fitDims(),maxW=Z.fullW?Z.fullW*4:40000;
+  w=Math.max(f.w,Math.min(maxW,w));
+  const k=w/Z.w;Z.x=ax-(ax-Z.x)*k;Z.y=ay-(ay-Z.y)*k;Z.w=w;Z.h=w/Z.ar;
+  Z.fit=w-f.w<1;clampZ();applyZ();if(!Z.fit)ensureFull();
+}
+function zoomBy(m,ax,ay){zoomTo(Z.w*m,ax,ay);}
+function zoomPct(pct,ax,ay){ // pct of real pixels; waits for full-res size if unknown
+  if(!Z.fullW){Z.pending=[pct,ax,ay];ensureFull();if(Z.fit)zoomTo(fitDims().w*2,ax,ay);return;}
+  zoomTo(Z.fullW*pct/100,ax,ay);}
+function ensureFull(){
+  const p=P();if(!p||Z.fullW||Z.loading)return;
+  Z.loading=true;const tok=Z.token,im=new Image();updateHud();
+  im.onload=()=>{if(tok!==Z.token)return;Z.loading=false;Z.fullW=im.naturalWidth;Z.fullH=im.naturalHeight;
+    $('#big').src=im.src;
+    if(Z.pending){const[pc,ax,ay]=Z.pending;Z.pending=null;zoomTo(Z.fullW*pc/100,ax,ay);}else applyZ();};
+  im.onerror=()=>{if(tok===Z.token){Z.loading=false;updateHud();}};
+  im.src=url(p.stem,'full');
+}
+function loadPhoto(p){
+  if(p.video){Z.token++;Z.fit=true;Z.fullW=0;loadVideo(p);return;}
+  stopVideo();renderVsum();
+  const big=$('#big');Z.token++;const tok=Z.token;
+  // remember zoom level + centre so the next frame opens at the same spot
+  if(!Z.fit&&Z.w){const r=stageR();Z.keep={ratio:Z.w/fitDims().w,pct:Z.fullW?Z.w/Z.fullW*100:0,cx:(r.width/2-Z.x)/Z.w,cy:(r.height/2-Z.y)/Z.h};}else Z.keep=null;
+  Z.fullW=Z.fullH=0;Z.loading=false;Z.pending=null;
+  const im=new Image();
+  im.onload=()=>{if(tok!==Z.token)return;Z.ar=im.naturalWidth/im.naturalHeight||1.5;big.src=im.src;
+    setFit();
+    if(Z.keep){const k=Z.keep,r=stageR(),w=Z.w*k.ratio;Z.w=w;Z.h=w/Z.ar;Z.x=r.width/2-k.cx*w;Z.y=r.height/2-k.cy*Z.h;Z.fit=false;clampZ();applyZ();if(k.pct)Z.pending=[k.pct,null,null];ensureFull();}};
+  im.src=url(p.stem,'preview');
+}
+function setupZoom(){
+  const st=$('#stage');let drag=null,moved=false;
+  st.addEventListener('wheel',e=>{e.preventDefault();if(!P())return;
+    if(isV()){const v=$('#vid'),d=e.deltaMode===1?e.deltaY*30:e.deltaY;if(v.duration)v.currentTime=Math.max(0,Math.min(v.duration,v.currentTime+d*0.01));return;}
+    const r=stageR();
+    const d=e.deltaMode===1?e.deltaY*30:e.deltaY;
+    zoomBy(Math.exp(-d*(e.ctrlKey?0.01:0.0025)),e.clientX-r.left,e.clientY-r.top);},{passive:false});
+  st.addEventListener('mousedown',e=>{if(e.button!==0||e.target.closest('.box b')||isV())return;
+    if(drawMode&&P()){const n=toNorm(e);drawing={x0:n.x,y0:n.y,x1:n.x,y1:n.y};drawBoxes();e.preventDefault();return;}
+    drag={x:e.clientX,y:e.clientY,zx:Z.x,zy:Z.y};moved=false;e.preventDefault();});
+  window.addEventListener('mousemove',e=>{if(!drawing||view!=='shoot')return;const n=toNorm(e);drawing.x1=n.x;drawing.y1=n.y;drawBoxes();});
+  window.addEventListener('mouseup',e=>{if(!drawing)return;const d=drawing;drawing=null;
+    const b=[Math.min(d.x0,d.x1),Math.min(d.y0,d.y1),Math.abs(d.x1-d.x0),Math.abs(d.y1-d.y0)];
+    if(b[2]>0.01&&b[3]>0.01){const p=P();p.boxes=(p.boxes||[]).concat([b]);saveBoxes(p);}else drawBoxes();});
+  $('#ov').addEventListener('click',e=>{const x=e.target.closest('.box b');if(!x)return;const p=P();p.boxes.splice(+x.dataset.i,1);saveBoxes(p);});
+  window.addEventListener('mousemove',e=>{if(!drag||view!=='shoot')return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
+    if(Math.abs(dx)+Math.abs(dy)>3)moved=true;if(moved&&!Z.fit){st.classList.add('panning');Z.x=drag.zx+dx;Z.y=drag.zy+dy;clampZ();applyZ();}});
+  window.addEventListener('mouseup',e=>{if(!drag)return;const wasDrag=moved;drag=null;st.classList.remove('panning');
+    if(!wasDrag&&e.target.id==='big'){const r=stageR();if(Z.fit)zoomPct(100,e.clientX-r.left,e.clientY-r.top);else setFit();}});
+}
+/* ---- videos: play in the stage, first-frame thumbnail, quick summary ---- */
+const isV=()=>{const p=P();return !!(p&&p.video);};
+const vsrc=(shoot,stem)=>`/video?shoot=${encodeURIComponent(shoot)}&stem=${encodeURIComponent(stem)}`;
+const vimg=(p,kind)=>`/vimg?shoot=${encodeURIComponent(S.name)}&stem=${encodeURIComponent(p.stem)}&kind=${kind}&v=${p.gen||0}`;
+function fmtDur(s){if(s==null||isNaN(s))return '–';s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+':'+String(m).padStart(2,'0'):m)+':'+String(x).padStart(2,'0');}
+function resLabel(m){if(!m||!m.w)return '';const lo=Math.min(m.w,m.h),hi=Math.max(m.w,m.h);
+  const r=hi>=3800?'4K':hi>=2500?'2.7K':lo>=1080?'1080p':lo>=720?'720p':lo+'p';return r+(m.h>m.w?' vertical':'');}
+const fmtMB=b=>b>=1e9?(b/1e9).toFixed(1)+' GB':b>=1e6?Math.round(b/1e6)+' MB':'<1 MB';
+let vMuted=true;
+function setupVideo(){const v=$('#vid');
+  v.onvolumechange=()=>{vMuted=v.muted;};
+  v.ontimeupdate=()=>{if(!v.duration)return;const i=Math.min(7,Math.floor(v.currentTime/v.duration*8));
+    $('#vsum').querySelectorAll('.frames div[data-i]').forEach(d=>d.classList.toggle('on',+d.dataset.i===i));};
+  v.onerror=()=>{if(isV())toast("This video can't play in the browser (codec?) — Tab opens it in a video app.",4000);};
+  $('#vsum').onclick=e=>{const d=e.target.closest('[data-i]');if(!d||!v.duration)return;v.currentTime=v.duration*(+d.dataset.i+0.5)/8;};
+}
+function stopVideo(){const v=$('#vid');if(!v)return;if(v.getAttribute('src')){v.pause();v.removeAttribute('src');v.load();}v.style.display='none';}
+function loadVideo(p){const v=$('#vid');
+  v.style.display='block';v.muted=vMuted;
+  v.poster=p.has_poster?vimg(p,'poster'):'';
+  v.src=vsrc(S.name,p.stem);
+  if(mode!=='grid'){const pr=v.play();if(pr)pr.catch(()=>{});}
+  renderVsum();}
+function renderVsum(){const el=$('#vsum');if(!el)return;const p=P();
+  if(!p||!p.video||mode==='grid'){if(el.style.display!=='none'){el.style.display='none';refit();layoutFloat();}return;}
+  const m=p.meta||{},s=p.vsum,c=[];
+  c.push(`<span>${fmtDur(m.dur)}</span>`);
+  if(m.w)c.push(`<span>${resLabel(m)}${m.fps?' · '+(Math.round(m.fps*100)/100)+' fps':''}</span>`);
+  if(m.fps>=100)c.push('<span class="hi">slow-mo</span>');
+  if(m.dur&&m.fps&&m.dur<=60&&/タイムラプス|timelapse/i.test(p.file.normalize('NFC')))c.push('<span class="hi">time-lapse</span>');
+  c.push(`<span>${m.audio?'🔊 audio':'🔇 no audio'}</span>`);
+  if(s){c.push(`<span class="hi">${s.motion<5?'static shot':s.motion<14?'some motion':'lots of motion'}</span>`);
+    if(s.bright<45)c.push('<span>dark / night</span>');else if(s.bright>200)c.push('<span>very bright</span>');
+    if(s.cuts>=2)c.push(`<span>${s.cuts} scene changes</span>`);}
+  if(m.size)c.push(`<span>${fmtMB(m.size)}</span>`);
+  if(m.time)c.push(`<span>${esc(m.time)}</span>`);
+  const tw=Math.round(62*(m.w&&m.h?m.w/m.h:16/9));
+  const fr=p.has_strip?Array.from({length:8},(_,i)=>`<div data-i="${i}" title="Jump here" style="width:${tw}px;background-image:url('${vimg(p,'strip')}');background-position:${i/7*100}% 0"></div>`).join('')
+    :`<div class="wait">${p.gen_failed?'Summary unavailable for this file':'Building summary…'}</div>`;
+  el.innerHTML=`<div class="frames">${fr}</div><div class="chips">${c.join('')}</div>`;
+  if(el.style.display!=='flex'){el.style.display='flex';refit();layoutFloat();}}
+/* background worker: renders the first frame + 8 evenly spaced frames in the browser, caches them on the server */
+const VQ=[];let vBusy=false;
+const needGen=p=>p.video&&!p.gen_failed&&(!p.has_poster||!p.has_strip);
+function queueVideos(){VQ.length=0;const order=vis.slice(cur).concat(vis.slice(0,cur));
+  order.forEach(i=>{const p=S.photos[i];if(needGen(p))VQ.push(p);});
+  S.photos.forEach(p=>{if(needGen(p)&&!VQ.includes(p))VQ.push(p);});vWork();}
+async function vWork(){if(vBusy)return;vBusy=true;
+  while(VQ.length){const p=VQ.shift();if(!S||!needGen(p))continue;const shoot=S.name;
+    try{await genVideo(p,shoot);}catch(e){p.gen_failed=true;}
+    if(S&&S.name===shoot){refreshVThumb(p);if(P()===p)renderVsum();}}
+  vBusy=false;}
+function once(el,ev,ms){return new Promise((res,rej)=>{const t=setTimeout(()=>{cl();rej(new Error('timeout '+ev));},ms);
+  const ok=()=>{cl();res();},bad=()=>{cl();rej(new Error('error'));};
+  const cl=()=>{clearTimeout(t);el.removeEventListener(ev,ok);el.removeEventListener('error',bad);};
+  el.addEventListener(ev,ok);el.addEventListener('error',bad);});}
+async function seekTo(v,t){if(Math.abs(v.currentTime-t)<0.01)return;const w=once(v,'seeked',10000);v.currentTime=t;await w;}
+async function genVideo(p,shoot){
+  const v=document.createElement('video');v.muted=true;v.preload='auto';v.playsInline=true;
+  const loaded=once(v,'loadeddata',20000);v.src=vsrc(shoot,p.stem);
+  try{
+    await loaded;const W=v.videoWidth,H=v.videoHeight,dur=v.duration;
+    if(!W||!H)throw new Error('no video');
+    if(!p.has_poster){ // the first frame
+      await seekTo(v,0);
+      const s=Math.min(1,640/Math.max(W,H)),c=document.createElement('canvas');c.width=Math.round(W*s);c.height=Math.round(H*s);
+      c.getContext('2d').drawImage(v,0,0,c.width,c.height);
+      await api('/api/vcache',{shoot,stem:p.stem,kind:'poster',data:c.toDataURL('image/jpeg',0.82)});
+      p.has_poster=true;p.gen=(p.gen||0)+1;if(S&&S.name===shoot)refreshVThumb(p);}
+    if(!p.has_strip&&isFinite(dur)&&dur>0){ // 8 frames across the clip + a quick motion / brightness read
+      const N=8,s=Math.min(1,240/Math.max(W,H)),fw=Math.round(W*s),fh=Math.round(H*s);
+      const sp=document.createElement('canvas');sp.width=fw*N;sp.height=fh;const g=sp.getContext('2d');
+      const tc=document.createElement('canvas');tc.width=32;tc.height=18;const tg=tc.getContext('2d',{willReadFrequently:true});
+      const grays=[];let bright=0;
+      for(let i=0;i<N;i++){await seekTo(v,Math.min(dur-0.05,dur*(i+0.5)/N));
+        g.drawImage(v,i*fw,0,fw,fh);tg.drawImage(v,0,0,32,18);
+        const d=tg.getImageData(0,0,32,18).data,a=new Float32Array(576);
+        for(let j=0;j<576;j++){a[j]=0.299*d[j*4]+0.587*d[j*4+1]+0.114*d[j*4+2];bright+=a[j];}grays.push(a);}
+      const diffs=[];for(let i=1;i<N;i++){let s2=0;for(let j=0;j<576;j++)s2+=Math.abs(grays[i][j]-grays[i-1][j]);diffs.push(s2/576);}
+      diffs.sort((x,y)=>x-y);
+      const sum={motion:diffs[Math.floor(diffs.length/2)],bright:bright/(576*N),cuts:diffs.filter(x=>x>45).length,frames:N};
+      await api('/api/vcache',{shoot,stem:p.stem,kind:'strip',data:sp.toDataURL('image/jpeg',0.8),sum});
+      p.has_strip=true;p.vsum=sum;p.gen=(p.gen||0)+1;}
+  }finally{v.removeAttribute('src');v.load();}
+}
+function refreshVThumb(p){if(!S)return;const pos=vis.findIndex(i=>S.photos[i]===p);const el=pos>=0&&$('#thumbs').children[pos];if(!el)return;
+  const im=el.querySelector('img');if(p.has_poster){im.src=vimg(p,'poster');im.style.display='';}
+  if(P()===p&&p.has_poster){const v=$('#vid');if(!v.poster)v.poster=vimg(p,'poster');}}
+/* ---- crop notes: reminder boxes, stored by PhotoFlow only (never written into the photo) ---- */
+let drawMode=false,drawing=null;
+const clamp01=v=>Math.max(0,Math.min(1,v));
+function toNorm(e){const r=stageR();return{x:clamp01((e.clientX-r.left-Z.x)/Z.w),y:clamp01((e.clientY-r.top-Z.y)/Z.h)};}
+function drawBoxes(){const o=$('#ov');if(!o)return;const p=P();let h='';
+  ((p&&p.boxes)||[]).forEach((b,i)=>{h+=`<div class="box" style="left:${b[0]*100}%;top:${b[1]*100}%;width:${b[2]*100}%;height:${b[3]*100}%"><b data-i="${i}" title="Remove this box">✕</b></div>`;});
+  if(drawing){const d=drawing;h+=`<div class="box tmp" style="left:${Math.min(d.x0,d.x1)*100}%;top:${Math.min(d.y0,d.y1)*100}%;width:${Math.abs(d.x1-d.x0)*100}%;height:${Math.abs(d.y1-d.y0)*100}%"></div>`;}
+  o.innerHTML=h;}
+function saveBoxes(p){drawBoxes();updateThumb(cur);
+  api('/api/boxes',{shoot:S.name,stem:p.stem,boxes:p.boxes||[]}).catch(e=>toast('Not saved: '+e.message));}
+function setDrawMode(on){drawMode=on;$('#stage').classList.toggle('drawing',on);$('#modepill').style.display=on?'block':'none';}
+/* ---- history / lineage panel (T) ---- */
+let tlOpen=false;
+const EV={shot:['Shot','#8d8d8d'],imported:['Imported','#8d8d8d'],copied:['Copied to Working','#e6e6e6'],edited:['Edit session','var(--edit)'],exported:['Exported','var(--exp)']};
+async function loadTimeline(){
+  const el=$('#tl'),p=P();
+  if(!tlOpen||!p||mode==='grid'){el.style.display='none';return;}
+  el.style.display='block';
+  let d;try{d=await api(`/api/history?shoot=${encodeURIComponent(S.name)}&stem=${encodeURIComponent(p.stem)}`);}catch(e){el.innerHTML='<div class="sub">'+esc(e.message)+'</div>';return;}
+  if(P()!==p)return;
+  const sum=[p.in_working?'in Working':'',p.edits?`${p.edits} edit session${p.edits>1?'s':''}`:'',p.exports?`exported ${p.exports}×`:''].filter(Boolean).join(' · ')||'not in Working yet';
+  el.innerHTML=`<h3>${esc(p.stem)} — history</h3><div class="sub" style="margin-bottom:6px">${sum}</div>`+
+   d.items.map(it=>{const[l,c]=EV[it.ev]||[it.ev,'#888'];
+     const label=it.ev==='edited'?`${l} ${it.n}${it.saves>1?` · ${it.saves} saves`:''}`:l;
+     const when=it.ev==='edited'&&it.end&&it.end!==it.t?`${it.t} → ${it.end.slice(-5)}`:it.t;
+     return `<div class="ev"><div class="dot" style="background:${c}"></div><div><div class="lbl">${esc(label)}${it.found?' <span class="sub">(found existing)</span>':''}</div><div class="sub">${esc(when)}</div>${it.file?`<div class="f">${esc(it.file)}</div>`:''}</div></div>`;}).join('');
+}
+function toggleTimeline(){tlOpen=!tlOpen;loadTimeline();}
+/* ---- live refresh: picks up saves in PImages / new exports while you work ---- */
+async function refreshFlags(){
+  if(view!=='shoot'||!S||document.hidden||drawing)return;
+  let d;try{d=await api('/api/shoot?name='+encodeURIComponent(S.name));}catch(e){return;}
+  if(view!=='shoot'||!S||nfcEq(d.name,S.name)===false)return;
+  const by={};d.photos.forEach(p=>by[p.stem]=p);let changed=false;
+  S.photos.forEach(p=>{const n=by[p.stem];if(!n)return;
+    ['in_working','edited','exported','edits','saves','exports'].forEach(k=>{if(p[k]!==n[k]){p[k]=n[k];changed=true;}});
+    if(p.in_working&&!p.picked){p.picked=true;p.rejected=false;changed=true;}});
+  S.working_dirs=d.working_dirs;S.edited_dirs=d.edited_dirs;
+  app.querySelectorAll('.top [data-w]').forEach(b=>{if(b.dataset.w!=='import')b.disabled=!(b.dataset.w==='working'?S.working_dirs:S.edited_dirs).length;});
+  if(changed){for(let i=0;i<vis.length;i++)updateThumb(i);updateHeader();show();if(tlOpen)loadTimeline();}
+}
+const nfcEq=(a,b)=>a.normalize('NFC')===b.normalize('NFC');
+setInterval(refreshFlags,8000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(view==='shoot')refreshFlags();else if(view==='dash')openDash();}});
+/* ---- right-click: open in Pixelmator / Lightroom / Photoshop … ---- */
+let APPS=null;
+async function apps(){if(!APPS){try{APPS=(await api('/api/apps')).apps;}catch(e){APPS=[];}}
+  const want=isV()?'video':'photo';return APPS.filter(a=>a.kind===want||a.kind==='any');}
+const appKey=()=>isV()?'pf_vapp':'pf_app';
+function lastApp(list){let l=null;try{l=localStorage.getItem(appKey());}catch(e){}return list.find(a=>a.path===l)||list[0];}
+async function openIn(app,which){const p=P();if(!p)return;
+  if(p.video)$('#vid').pause();
+  try{const r=await api('/api/open',{shoot:S.name,stem:p.stem,app:app.path||app,which});
+    if(app.path){try{localStorage.setItem(appKey(),app.path);}catch(e){}toast(`Opening ${r.path.split('/').pop()} in ${app.name}`);} }
+  catch(e){toast(e.message);}}
+function hideCtx(){$('#ctx')&&($('#ctx').style.display='none');}
+async function showCtx(e){
+  e.preventDefault();const p=P();if(!p)return;const m=$('#ctx');
+  const [list,f]=await Promise.all([apps(),p.video?Promise.resolve({}):api(`/api/files?shoot=${encodeURIComponent(S.name)}&stem=${encodeURIComponent(p.stem)}`).catch(()=>({}))]);
+  const from=p.video?'video in Import':f.working?'Working copy':'original in Import (not copied yet)';
+  const def=lastApp(list);
+  let h=`<div class="hd">${esc(p.stem)} · opens the ${from}</div>`;
+  list.forEach((a,i)=>{h+=`<div class="it" data-a="${i}"><span>Open in ${esc(a.name)}</span>${def&&a.path===def.path?'<span class="k">Tab</span>':''}</div>`;});
+  if(!list.length)h+='<div class="it" data-d="1"><span>Open with default app</span></div>';
+  if(f.edited)h+=`<div class="sep"></div><div class="it" data-ed="1"><span>Continue editing ${esc(f.edited.split('/').pop())}</span></div>`;
+  if(f.working)h+=`<div class="it" data-imp="1"><span>Open original from Import</span></div>`;
+  h+=`<div class="sep"></div><div class="it" data-fi="1"><span>Show in Finder</span></div>`;
+  if(!p.in_working)h+=`<div class="it" data-pk="1"><span>${p.picked?'Unpick':'Pick'}</span><span class="k">F</span></div><div class="it" data-rj="1"><span>${p.rejected?'Unreject':'Reject'}</span><span class="k">X</span></div>`;
+  h+=`<div class="it" data-hi="1"><span>${tlOpen?'Hide':'Show'} history</span><span class="k">T</span></div>`;
+  const prj=p.video?[]:((await api(`/api/photo-projects?shoot=${encodeURIComponent(S.name)}&stem=${encodeURIComponent(p.stem)}`).catch(()=>({projects:[]}))).projects||[]);
+  if(prj.length)h+='<div class="sep"></div>'+prj.map((x,i)=>x.posted
+    ?`<div class="it" data-pu="${i}"><span>Unmark posted · ${esc(x.name)}</span>${x.url?'<span class="k">has link</span>':''}</div>`
+    :`<div class="it" data-pp="${i}"><span>Mark as posted · ${esc(x.name)}…</span></div>`).join('');
+  m.innerHTML=h;m.style.display='block';
+  const w=m.offsetWidth,hh=m.offsetHeight;
+  m.style.left=Math.min(e.clientX,innerWidth-w-8)+'px';m.style.top=Math.min(e.clientY,innerHeight-hh-8)+'px';
+  m.onclick=ev=>{const it=ev.target.closest('.it');if(!it)return;hideCtx();const d=it.dataset;
+    if(d.a)openIn(list[+d.a],'auto');else if(d.d)openIn('default','auto');else if(d.ed)openIn('default','edited');
+    else if(d.imp)openIn(def||'default','import');else if(d.fi)openIn('finder','auto');
+    else if(d.pk)mark('pick');else if(d.rj)mark('reject');else if(d.hi)toggleTimeline();
+    else if(d.pp)postPhotos(prj[+d.pp].name,[S.name+'|'+p.stem]);
+    else if(d.pu)api('/api/project',{name:prj[+d.pu].name,unpost_photo:S.name+'|'+p.stem}).then(()=>toast('Unmarked')).catch(er=>toast(er.message));};
+}
+document.addEventListener('mousedown',e=>{if(!e.target.closest('#ctx'))hideCtx();});
+async function openDefaultEditor(){const list=await apps();const a=lastApp(list);if(a)openIn(a,'auto');else openIn('default','auto');}
+function pan(dx,dy){if(Z.fit)return;Z.x-=dx;Z.y-=dy;clampZ();applyZ();}
+async function copyPicks(){
+  const b=$('#copyBtn');b.disabled=true;
+  try{
+    let j=await api('/api/copy',{shoot:S.name});
+    while(j.running){b.textContent=`Copying ${j.done}/${j.total} files…`;await sleep(400);j=await api('/api/job?id='+j.id);}
+    toast(j.errors.length?`Copied with ${j.errors.length} error(s): ${j.errors[0]}`:`Copied ${j.total} file${j.total===1?'':'s'} to ${j.target_name} · edit folder ready: ${j.edited_name}`,4000);
+  }catch(e){toast(e.message);}
+  const p=P();await openShoot(S.name,p&&p.stem);
+}
+async function toggleDone(){
+  try{await api('/api/shootflag',{shoot:S.name,done:!S.manual_done});S.manual_done=!S.manual_done;updateHeader();toast(S.manual_done?'Shoot marked done':'Shoot reopened');}catch(e){toast(e.message);}
+}
+document.addEventListener('keydown',e=>{
+  if(view!=='shoot'||e.metaKey||e.ctrlKey||e.altKey)return;
+  const k=e.key.toLowerCase();let h=true;
+  if($('#ctx').style.display==='block'){if(k==='escape'){hideCtx();e.preventDefault();return;}hideCtx();}
+  const step=mode==='grid'?gridCols():1,single=mode!=='grid';
+  if(single&&isV()&&'qe1234 '.includes(k)&&k.length===1||single&&isV()&&'zbv'.includes(k)&&k.length===1){
+    const v=$('#vid'),fps=(P().meta&&P().meta.fps)||30;
+    if(k===' '){if(v.paused){const pr=v.play();if(pr)pr.catch(()=>{});}else v.pause();}
+    else if(k==='q'||k==='e'){const sg=k==='q'?-1:1;if(e.shiftKey){v.pause();v.currentTime=Math.max(0,v.currentTime+sg/fps);}
+      else v.currentTime=Math.max(0,Math.min(v.duration||0,v.currentTime+sg*3));}
+    else if('1234'.includes(k)&&v.duration)v.currentTime=v.duration*(+k-1)/4;
+    e.preventDefault();return;}
+  if(e.shiftKey&&single&&!Z.fit&&'wasd'.includes(k)&&k.length===1){const r=stageR(),px=r.width*0.25;
+    pan(k==='a'?-px:k==='d'?px:0,k==='w'?-px:k==='s'?px:0);}
+  else if(k==='d'||k==='arrowright')go(cur+1);
+  else if(k==='a'||k==='arrowleft')go(cur-1);
+  else if(k==='s'||k==='arrowdown')go(cur+step);
+  else if(k==='w'||k==='arrowup')go(cur-step);
+  else if(k==='home')go(0);else if(k==='end')go(vis.length-1);
+  else if(k===' '||k==='f'||k==='p')mark('pick');
+  else if(k==='x')mark('reject');
+  else if(k==='c'||k==='u')mark('clear');
+  else if(k==='e'&&!single)setMode('loupe');
+  else if(k==='e')zoomBy(1.5);
+  else if(k==='q')zoomBy(1/1.5);
+  else if(k==='z'){if(!single)setMode('loupe');if(Z.fit)zoomPct(100);else setFit();}
+  else if(k==='1'&&single)setFit();
+  else if(k==='2'&&single)zoomPct(50);
+  else if(k==='3'&&single)zoomPct(100);
+  else if(k==='4'&&single)zoomPct(200);
+  else if(k==='g')setMode(single?'grid':'loupe');
+  else if(k==='enter'&&!single)setMode('loupe');
+  else if(k==='t')toggleTimeline();
+  else if(k==='tab')openDefaultEditor();
+  else if(k==='b'&&single)setDrawMode(!drawMode);
+  else if(k==='v'&&single){const p=P();if(p&&p.boxes&&p.boxes.length){p.boxes=[];saveBoxes(p);toast('Crop notes cleared');}}
+  else if(k==='r'){auto=!auto;updateHeader();toast('Auto-advance '+(auto?'on':'off'));}
+  else if(k==='escape'||k==='`'){if(drawMode)setDrawMode(false);else if(single&&!Z.fit)setFit();else if(!single)setMode('loupe');else location.hash='#/';}
+  else h=false;
+  if(h)e.preventDefault();
+});
+route();
+</script></body></html>
+"""
+
+
+def main():
+    if not os.path.isdir(IMPORT):
+        print("Can't find %s - put this folder inside your PhotoWorkflow folder." % IMPORT)
+        sys.exit(1)
+    url = "http://127.0.0.1:%d/" % PORT
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    except OSError:
+        print("PhotoFlow already running - opening", url)
+        webbrowser.open(url)
+        return
+    server.daemon_threads = True
+    if not os.environ.get("PHOTOFLOW_NO_CARD_WATCH"):
+        threading.Thread(target=watch_cards, daemon=True).start()
+    print("PhotoFlow running at %s  (folder: %s)" % (url, ROOT))
+    print("Leave this window open while you work. Press Ctrl+C to stop.")
+    if not os.environ.get("PHOTOFLOW_NO_BROWSER"):
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
+if __name__ == "__main__":
+    main()

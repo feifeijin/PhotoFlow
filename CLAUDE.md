@@ -1,0 +1,70 @@
+# PhotoFlow — 给 Claude Code 的项目说明
+
+PhotoFlow 是 Feifei 为自己的修图流程写的本地工具：选片（culling）、跟踪每张照片的进度、管理小红书系列（如「湘南101」）的组图和导出。
+现在是自用阶段，暂不公开发布；以后可能做成给非程序员用的正式 App。
+
+## 照片工作流（PhotoWorkflow 文件夹）
+
+本文件夹 `00_PhotoFlow` 放在 `PhotoWorkflow` 里，`ROOT` = 上一级目录（可用 `PHOTOFLOW_ROOT` 覆盖）。
+
+| 目录 | 用途 |
+|---|---|
+| `01_Import` | 从相机卡导入的全部原片（主要是 Sony ARW）。`.import_log.tsv` 是导入记录 |
+| `02_Working/Raw` | 选中的照片，从 Import **复制**过来 |
+| `02_Working/PImages` | 在修图软件（主要是 Pixelmator Pro）里修好的文件，按拍摄文件夹对应存放 |
+| `03_Export` | 最终导出的成片 |
+| `04_Reference` | 参考资料 |
+| `05_Distribute` | 按平台（尺寸/裁切）导出的分发版本 |
+| `06_Video` | 视频 |
+
+流程：Import → 选片复制到 Working/Raw → 外部软件修图存到 PImages → 导出到 Export / Distribute。
+PhotoFlow 负责把这个循环可视化、记录每张照片的修图和导出历史（重修参赛也要算），以后做年度报告。
+
+## 铁律
+
+- **绝不删除、移动或改写原片。** 选片只做复制；裁切提示框等只是记录，不碰原文件。
+- **完全本地。** 没有服务器、没有在线数据库。用户卸载就丢失全部历史——这是产品边界，不要加云端同步或账号系统（以后的归档功能另行设计）。
+- 只监听 `127.0.0.1`。
+- 后端只用 **Python 3 标准库**，不引入 pip 依赖。macOS 原生能力通过 `sips`、`osascript`（JXA 脚本）调用；ImageMagick（`magick`）是可选的。
+
+## 代码结构
+
+- `photoflow.py`（约 4800 行，单文件）：HTTP 服务（`ThreadingHTTPServer`，默认端口 8765）+ 全部业务逻辑 + 前端（文件末尾的 `HTML` 字符串，内嵌 HTML/CSS/JS）。
+  - 扫描拍摄文件夹、选片状态：`scan()`、`shoot_detail()`、`do_mark()`、`start_copy()`
+  - RAW 预览与缓存：`raw_preview()`、`image_for()`；缓存在 `~/Library/Caches/PhotoFlow`
+  - 视频：自己解析 MP4 box 读取元数据（`_parse_mp4()`、`video_meta()`）
+  - 修图/导出历史：`record_history()` → `history.jsonl`，`snapshot.json` 用于比对文件变化
+  - 相机卡自动导入：`watch_cards()` 监视 `/Volumes`，`import_cards()` 写入 `01_Import`
+  - 用外部软件打开：`detect_apps()`、`open_photo()`（Pixelmator Pro、Lightroom、Final Cut 等）
+  - 系列项目（小红书）：`projects.json`，`DEFAULT_PROJECTS` 里是「湘南101」的默认配置（关键词 + GPS 范围匹配拍摄）
+  - AI 功能：通过本机 `claude` CLI 调用（`claude_json()`），用拼好的 contact sheet 一次给 AI 看多张图。打分 `ai_suggest()`、组图补全 `ai_fill()`、文案 `ai_caption()`、模板编辑 `ai_template()`。模型可用 `PHOTOFLOW_*_MODEL` 环境变量切换
+  - 平台版本与导出：`PLATFORMS`、`set_version()`、`render_version()`、`export_set()`
+  - 封面/信息卡模板：`TEMPLATE_SHONAN`、`project_template()`、`save_render()`
+  - 路由在 `class Handler` 的 `do_GET` / `do_POST` 里（`/api/...`、`/img`、`/video` 等）
+- `render.js`：JXA 脚本，用 ImageIO 做全分辨率裁切/转换，保留 ICC。
+- `contactsheet.js`：JXA 脚本，把多张缩略图拼成一张带标签的 contact sheet 给 AI 看。
+- `PhotoFlow.command`：双击启动。
+- 运行时数据（不要手改结构，改代码时注意兼容旧数据）：`state.json`（每次拍摄的 picks/rejects/done）、`projects.json`、`history.jsonl`、`snapshot.json`。
+
+## 运行
+
+```bash
+python3 photoflow.py
+```
+
+常用环境变量：`PHOTOFLOW_ROOT`、`PHOTOFLOW_PORT`、`PHOTOFLOW_CACHE`、`PHOTOFLOW_NO_BROWSER`、`PHOTOFLOW_NO_CARD_WATCH`、`PHOTOFLOW_CLAUDE`（claude CLI 路径）。
+
+## 开发约定
+
+- UI 快捷键：Feifei 始终用**左手**操作键盘。新加的快捷键请用左手区的键，方向用 **WASD**。
+- 修图建议的提示词用中文写，但 Pixelmator Pro 的工具和滑杆名称保留英文原名（见 `EDIT_PROMPT_PIXELMATOR`）。
+- 改动前不要再手动复制 `photoflow.py.bak-*`，改用 git 管理版本。
+- 改完至少启动一次服务，确认首页和相关 API 能正常返回。
+
+## 方向（还没做，做之前先确认）
+
+- **Agent-native / AI-native**：每个人的工作流不同且会变，流程本身要能由用户通过 AI 自定义；不是给 Claude Code 套个壳。也希望 Claude Code 等 agent 能直接连接 PhotoFlow 帮忙选片、给建议。
+- 给所有照片自动打标签（日落、船、云海……），按主题快速找出参赛候选（九图主题组、单图切九宫格）。
+- 归档：把 RAW 压缩/转移到外接硬盘或云端，本地保留标签和记录，需要时能找回。这部分可能是将来收费的部分。
+- 打包：测试阶段保持本地 Web App；之后做成 Mac App（倾向 **Tauri**，主要看框架稳定性和健壮性，之前考虑过 Electron），再做 Windows 版。
+- 产品取向：不追求所有摄影师，而是把付费用户服务好。
