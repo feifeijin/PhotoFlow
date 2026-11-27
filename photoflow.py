@@ -1573,7 +1573,7 @@ def project_summary(name):
                    "scored": sum(1 for p in pool if p["id"] in scores),
                    "with_gps": sum(1 for p in photos if p["gps"]), "posted": len(proj["posted"]),
                    "shuffle_picked": sum(1 for p in shufflable if p["picked"]), "shuffle_all": len(shufflable)},
-        "pool": proj.get("pool", "all"),
+        "pool": proj.get("pool", "all"), "mode": proj.get("mode", "factory"),
         "suggestions": with_orient(with_edit_state(live_suggestions(proj, skipped, posted_ids))),
         "trash": with_orient(sorted([dict(x, paid=is_paid(x)) for x in proj["suggestions"] if x.get("trashed")],
                                     key=lambda x: -x["trashed"])),
@@ -1643,7 +1643,7 @@ def live_suggestions(proj, skipped, posted_ids):
         if s.get("trashed"):
             continue
         left = [x for x in s["photos"] if x["id"] not in posted_ids]
-        if len(left) >= 2:
+        if len(left) >= (1 if s.get("source") == "author" else 2):  # an author post may start with one photo
             out.append(dict(s, photos=left, removed=len(s["photos"]) - len(left)))
     return out
 
@@ -1697,6 +1697,8 @@ def project_update(name, body):
             proj["brief"] = str(body["brief"])[:2000]
         if body.get("pool") in ("picked", "all"):
             proj["pool"] = body["pool"]
+        if body.get("mode") in ("author", "factory"):
+            proj["mode"] = body["mode"]
         if "post" in body or "photos" in body:  # mark a suggestion or some photos as posted
             sug = next((s for s in proj["suggestions"] if s["id"] == body.get("post")), None)
             ids = [p["id"] for p in sug["photos"]] if sug else [str(x) for x in body.get("photos", [])]
@@ -2374,6 +2376,8 @@ def _candidates(proj, s, limit=None, orient=True):
     orient: only photos with the set's orientation (横图 / 竖图)."""
     photos, _ = project_photos(proj)
     so = set_orient([x for x in s["photos"] if not x.get("auto")] or s["photos"]) if orient else ""
+    author = s.get("source") == "author"
+    words = _idea_words(s.get("intent", "")) if author else set()
     scores = proj["scores"]
     inset = {x["id"] for x in s["photos"]}
     queued = queued_ids(proj) - inset
@@ -2384,17 +2388,21 @@ def _candidates(proj, s, limit=None, orient=True):
     prefs = proj.get("prefs", {})
     out = []
     for p in photos:
-        if p["id"] in inset or p["id"] in queued or p["rejected"] or p["posted"] or p["id"] not in scores:
+        if p["id"] in inset or p["id"] in queued or p["rejected"] or p["posted"] or (p["id"] not in scores and not author):
             continue
         if not pool_ok(proj, p) or not _compat(p.get("o"), so):
             continue
         if any(_near_dup(p, x) for x in s["photos"]):
             continue
-        sc = scores[p["id"]]
+        sc = scores.get(p["id"], {})
         t = derived_tags(sc)
         fit = sum(0.4 if g in GENERIC_TAGS else 1 for g in t & union) + \
             sum(0.6 if g in GENERIC_TAGS else 1.5 for g in t & common)
-        quality = max(sc.get("score", 0) - 4, 0.5)
+        if words and any(w in sc.get("subject", "") + " ".join(t) + p["shoot"] for w in words):
+            fit += 3
+        if author and any(p["shoot"] == x["shoot"] for x in anchors):
+            fit += 1  # same shoot as the photo the post starts from
+        quality = max(sc.get("score", 0) - 4, 0.5) if sc else 1.5
         pref = math.exp(max(-1.0, min(1.2, 0.15 * sum(prefs.get(g, 0) for g in t))))
         out.append((p, sc, (0.5 + fit) * quality * pref * (1.3 if p["picked"] else 1)))
     out.sort(key=lambda r: -r[2])
@@ -3068,7 +3076,7 @@ def card_content(name, set_id):
         raise KeyError("Set not found")
     c = dict(s.get("card") or {})
     c.setdefault("no", s.get("post_no", ""))
-    c.setdefault("subtitle", "")
+    c.setdefault("subtitle", s.get("intent", "") if s.get("source") == "author" else "")
     c.setdefault("card_title", "")
     c.setdefault("cover_photo", s["photos"][0]["id"] if s["photos"] else "")
     secs = dict(c.get("sections") or {})
@@ -3432,13 +3440,15 @@ def _card_want(proj, s, pname, fields, auto):
     if fields:
         want = [f for f in fields if f in all_f or f in ("cover", "caption")]
     elif auto:
-        want = [f for f in CARD_TEXT_FIELDS if not (c.get(f) or "").strip()] + \
+        want = [f for f in CARD_TEXT_FIELDS if not (c.get(f) or "").strip()
+                and not (f == "subtitle" and s.get("source") == "author")] + \
                ["sec:" + k for k in names if not (secs.get(k) or "").strip()]
         if want and "cover_photo" not in c:
             want.append("cover")
     else:
         want = all_f + ["cover"]
-    if want and not (s.get("caption") or "").strip() and "caption" not in want and not fields:
+    if want and not (s.get("caption") or "").strip() and "caption" not in want and not fields \
+            and s.get("source") != "author":
         want.append("caption")  # one call also writes the post text when there is none yet
     return want
 
@@ -3569,6 +3579,62 @@ FONT_DIR = os.path.join(APP_DIR, "fonts")
 FONT_FILES = {"NotoSerifSC-Light.otf", "NotoSerifSC-Regular.otf", "NotoSerifSC-Bold.otf", "NotoSerifSC-SemiBold.otf"}
 
 
+
+
+# ---------------------------------------------------------------- ✍️ 作者模式: a post starts from one photo and one sentence
+def author_pool(name):
+    """Every usable photo of the project (no scores), newest shoot first – to choose the photo a post starts from."""
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+    photos, _ = project_photos(proj)
+    queued = queued_ids(proj)
+    out = [{"id": p["id"], "shoot": p["shoot"], "stem": p["stem"], "picked": p["picked"], "o": p["o"],
+            "date": p["date"], "busy": p["id"] in queued}
+           for p in photos if not p["rejected"] and not p["posted"]]
+    out.sort(key=lambda p: (-int(p["date"] or 0), p["shoot"], p["stem"]))
+    return {"photos": out}
+
+
+def author_new(name, photo, intent=""):
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+    photos, _ = project_photos(proj)
+    p = next((x for x in photos if x["id"] == photo and not x["rejected"] and not x["posted"]), None)
+    if not p:
+        raise KeyError("That photo can't start a post (posted or rejected?)")
+    intent = str(intent or "").strip()[:200]
+    s = {"id": "a%d" % int(time.time() * 1000), "time": time.time(), "kept": time.time(), "status": "queued",
+         "source": "author", "intent": intent, "theme": intent, "why": "", "title": "", "caption": "", "tags": [],
+         "photos": [_photo_entry(p, proj["scores"].get(p["id"], {}))]}
+    with PROJ_LOCK:
+        pr = load_projects()
+        pr[pname]["suggestions"].insert(0, s)
+        save_projects(pr)
+    return with_orient([s])[0]
+
+
+def set_text(name, set_id, body):
+    """Your own words for a post: the sentence it is about, 小红书 title, body text, tags."""
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+        s = _find_set(proj, set_id)
+        if not s:
+            raise KeyError("Set not found")
+        for k, n in (("title", 60), ("caption", 4000), ("intent", 200)):
+            if k in body:
+                s[k] = str(body[k] or "").strip()[:n]
+        if "intent" in body and s.get("source") == "author":
+            s["theme"] = s["intent"]
+        if "tags" in body:
+            s["tags"] = ["#" + t.lstrip("#") for t in re.split(r"[\s,，、]+", str(body["tags"] or "")) if t.lstrip("#")][:15]
+        s["edited"] = time.time()
+        save_projects(pr)
+        return with_orient([dict(s)])[0]
+
+
 # ---------------------------------------------------------------- server
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -3678,6 +3744,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(job or {"error": "no job"}, 200 if job else 404)
             elif u.path == "/api/template":
                 self.json(template_payload(q.get("name", "")))
+            elif u.path == "/api/author-pool":
+                self.json(author_pool(q.get("name", "")))
             elif u.path == "/api/edit-states":
                 self.json(edit_states(q.get("name", "")))
             elif u.path.startswith("/font/"):
@@ -3810,6 +3878,10 @@ class Handler(BaseHTTPRequestHandler):
             elif u == "/api/roll":
                 self.json(local_roll(body.get("name", ""), max(1, min(60, int(body.get("n", 10)))),
                                      "top" if body.get("where") == "top" else "bottom"))
+            elif u == "/api/author-new":
+                self.json(author_new(body.get("name", ""), body.get("photo", ""), body.get("intent", "")))
+            elif u == "/api/set-text":
+                self.json(set_text(body.get("name", ""), body.get("set", ""), body))
             elif u == "/api/ai-card":
                 self.json(ai_card(body.get("name", ""), body.get("set", ""),
                                   [str(f) for f in body.get("fields") or []][:12] or None, bool(body.get("auto"))))
@@ -4077,6 +4149,14 @@ span.st-raw,span.st-editing,span.st-done{padding:0 5px;border-radius:3px;font-si
 .vsum{margin:4px 0 6px;font-size:12px;color:var(--dim)}
 .vsum b{color:var(--text);font-weight:600}
 .warnc{color:#ff8a65}
+.intent{font-size:17px;font-weight:600;margin-bottom:6px;line-height:1.4}
+.modesw{display:inline-flex;gap:6px;align-items:center;margin-left:auto;padding:4px 12px;border:1px solid var(--line);border-radius:999px;font-size:13px;cursor:pointer;white-space:nowrap}
+#pk .pkhd{grid-column:1/-1;font-weight:600;margin-top:6px;color:var(--dim)}
+#pk .pkit.on{border-color:var(--pick)}
+#pk .anfoot{display:flex;gap:10px;align-items:stretch;border-top:1px solid var(--line);padding-top:8px}
+#pk #anprev{height:110px;border-radius:4px}
+#pk textarea{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;resize:vertical}
+#pk .tebox input{width:100%}
 </style></head><body><div id="app"></div><div class="toast" id="toast"></div>
 <script>
 const $=(s,e=document)=>e.querySelector(s);
@@ -4177,14 +4257,15 @@ const pthumb=(p,size='thumb')=>`/img?shoot=${encodeURIComponent(p.shoot)}&stem=$
 async function openProject(name){
   view='project';clearTimeout(aiTimer);
   let P;try{P=await api('/api/project?name='+encodeURIComponent(name));}catch(e){toast(e.message);location.hash='#/';return;}
-  PRJ=P;
+  PRJ=P;AUTHOR=P.mode==='author';
   const c=P.counts;
   const area=P.area?`GPS area ${P.area[0]}–${P.area[1]}N, ${P.area[2]}–${P.area[3]}E`:'no GPS area';
   const sh=P.shoots.map(s=>`<div class="prow"><span class="nm">${esc(s.name)}</span>
      <span class="sub">${s.photos} photos · ${s.match==='excluded'?'removed by you':s.match==='manual'?'added by you':s.match==='keyword'?'keyword':'GPS only'}${s.gps_in?` · ${s.gps_in} GPS in area`:''}${s.gps_out?` · ${s.gps_out} GPS outside`:''}</span>
      <button data-s="${esc(s.name)}" data-m="${s.match==='excluded'?'reset':'exclude'}">${s.match==='excluded'?'Undo':'Remove'}</button></div>`).join('');
   app.innerHTML=`<div class="dash"><div class="wrap">
-   <div style="display:flex;gap:10px;align-items:center"><button onclick="location.hash='#/'">← All shoots</button><h1>📍 ${esc(P.name)}</h1></div>
+   <div style="display:flex;gap:10px;align-items:center"><button onclick="location.hash='#/'">← All shoots</button><h1>📍 ${esc(P.name)}</h1>
+     <label class="modesw" title="Each post starts from one photo you choose and one sentence; scores and AI grouping are hidden"><input type="checkbox" id="authmode" ${AUTHOR?'checked':''}> ✍️ 作者模式</label></div>
    <div class="root">${esc(P.brief)}</div>
    <div class="totals">
     <div class="tot"><b>${c.pool}</b><span>unposted photos (${c.picked} picked)</span></div>
@@ -4193,14 +4274,15 @@ async function openProject(name){
     <div class="tot"><b>${c.posted}</b><span>posts published</span></div>
    </div>
    <div class="bar-row">
-    <button id="aigo" title="AI looks at a random batch of good photos and builds new sets">🧠 AI 重新配组</button>
-    <button id="aian" ${c.pool-c.scored?'':'disabled'}>🔍 Analyse more photos (${Math.min(P.batch_max,c.pool-c.scored)} of ${c.pool-c.scored} left)</button><span id="aist" class="sub"></span></div>
-   <div class="sub" style="margin-top:6px">🎲 摇一摇: just scroll down – more sets load by themselves, built on this Mac from the saved analysis (no AI, no cost). 👍 saves a set and teaches it what you like; 👎 never shows that combination again. ✍️ asks AI for a caption only for sets you keep.${P.runs.length?'<br>Recent AI runs: '+P.runs.map(r=>`${new Date(r.time*1000).toLocaleDateString()} ${r.mode||'suggest'}${r.scored?' '+r.scored+' new':''} · $${(r.cost||0).toFixed(2)}`).join(' · '):''}</div>
+    ${AUTHOR?'<button id="authnew" class="primary">✍️ 新的一篇 · 从一张照片开始</button>':''}<button id="aigo" ${AUTHOR?'style="display:none"':''} title="AI looks at a random batch of good photos and builds new sets">🧠 AI 重新配组</button>
+    <button id="aian" ${AUTHOR?'style="display:none"':''} ${c.pool-c.scored?'':'disabled'}>🔍 Analyse more photos (${Math.min(P.batch_max,c.pool-c.scored)} of ${c.pool-c.scored} left)</button><span id="aist" class="sub"></span></div>
+   ${AUTHOR?'<div class="sub" style="margin-top:6px">✍️ 作者模式：每一篇从你选的一张照片和一句你想说的话开始，其余照片由你来挑。分数和 AI 配组都藏起来了；AI 只在你需要时帮你找照片，或者写机位、时间、交通这些信息。🎲 灵感 = 随手翻翻你忘掉的照片。</div>':''}
+   <div class="sub" style="margin-top:6px${AUTHOR?';display:none':''}">🎲 摇一摇: just scroll down – more sets load by themselves, built on this Mac from the saved analysis (no AI, no cost). 👍 saves a set and teaches it what you like; 👎 never shows that combination again. ✍️ asks AI for a caption only for sets you keep.${P.runs.length?'<br>Recent AI runs: '+P.runs.map(r=>`${new Date(r.time*1000).toLocaleDateString()} ${r.mode||'suggest'}${r.scored?' '+r.scored+' new':''} · $${(r.cost||0).toFixed(2)}`).join(' · '):''}</div>
    <div class="tabs" id="ptabs">
-    <button data-t="roll">🎲 摇一摇</button>
+    <button data-t="roll">${rollLabel()}</button>
     <button data-t="queued">✅ 待修图发布 <span class="n">${P.suggestions.filter(x=>x.status==='queued').length}</span></button>
     <button data-t="ready">🖼 成图 <span class="n">${P.suggestions.filter(x=>x.status==='ready').length}</span></button>
-    <button data-t="ai">🧠 AI 推荐 <span class="n">${P.suggestions.filter(x=>x.status!=='queued'&&x.status!=='ready').length}</span></button>
+    <button data-t="ai" ${AUTHOR?'style="display:none"':''}>🧠 AI 推荐 <span class="n">${P.suggestions.filter(x=>x.status!=='queued'&&x.status!=='ready').length}</span></button>
     <button data-t="posted">📮 Posted <span class="n">${P.posted.length}</span></button>
     <button data-t="trash">🗑 回收站 <span class="n">${P.trash.length}</span></button>
     <button data-t="settings">⚙️ 设置</button>
@@ -4273,7 +4355,11 @@ async function openProject(name){
   $('#br').onclick=()=>{const k=prompt('What is this project about? (the AI reads this)',P.brief);if(k!=null)upd({brief:k});};
   bindCards($('#sugs'));if($('#aisugs'))bindCards($('#aisugs'));bindCards($('#trashbox'));bindCards($('#readybox'));
   $('#ptabs').onclick=e=>{const b=e.target.closest('[data-t]');if(b)setTab(b.dataset.t);};
+  if(AUTHOR&&PTAB==='ai')PTAB='queued';
   setTab(PTAB);
+  const an=$('#authnew');if(an)an.onclick=()=>authorNew();
+  $('#authmode').onchange=e=>{const on=e.target.checked;api('/api/project',{name:P.name,mode:on?'author':'factory'})
+    .then(()=>{if(on&&PTAB==='ai')PTAB='queued';return openProject(P.name);}).then(()=>toast(on?'✍️ 作者模式':'作者模式 off')).catch(er=>toast(er.message));};
   buildFeed(P.name,P.roll);renderFeed();
   const dash=app.querySelector('.dash'),sk='pf_rollscroll_'+P.name;
   let st=0;dash.addEventListener('scroll',()=>{if(PTAB!=='roll')return;clearTimeout(st);st=setTimeout(()=>{try{localStorage.setItem(sk,dash.scrollTop);}catch(e){}},200);},{passive:true});
@@ -4309,7 +4395,7 @@ function renderFeed(since){
   box.innerHTML=FEED.batches.map(batchHTML).join('')+'<div id="more" class="sub">Loading more sets…</div>';
   bindCards(box);
   if(since!==undefined)$('#hint').innerHTML=since>=10?`<div class="sub" style="margin-top:10px;color:var(--edit)">看了很多组还没满意？试试 🧠 AI 重新配组 – it looks at the photos themselves and builds story-driven sets.</div>`:'';
-  const n=app.querySelector('#ptabs [data-t="roll"]');if(n)n.innerHTML='🎲 摇一摇'+(feedCount()?` <span class="n">${feedCount()}</span>`:'');
+  const n=app.querySelector('#ptabs [data-t="roll"]');if(n)n.innerHTML=rollLabel()+(feedCount()?` <span class="n">${feedCount()}</span>`:'');
   watchMore();
 }
 function watchMore(){
@@ -4331,7 +4417,7 @@ async function loadMore(){
   const el=$('#more'),root=app.querySelector('.dash');
   if(el&&root&&el.getBoundingClientRect().top<root.clientHeight+1600)setTimeout(loadMore,50);
 }
-function renderTabCount(){const t=app.querySelector('#ptabs [data-t="roll"]');if(t)t.innerHTML='🎲 摇一摇'+(feedCount()?` <span class="n">${feedCount()}</span>`:'');}
+function renderTabCount(){const t=app.querySelector('#ptabs [data-t="roll"]');if(t)t.innerHTML=rollLabel()+(feedCount()?` <span class="n">${feedCount()}</span>`:'');}
 function dropFromFeed(id){FEED.batches.forEach(b=>b.sets=b.sets.filter(x=>x.id!==id));if(PRJ)PRJ.roll=FEED.batches.flatMap(b=>b.sets);
   const n=app.querySelector('#ptabs [data-t="roll"] .n');if(n)n.textContent=feedCount();}
 let LB=null;
@@ -4352,7 +4438,7 @@ function drawLB(){
   el.innerHTML=`<button class="lbx" title="Close (Esc)">✕</button>
    <div class="lbmain"><button class="lbp" ${n<2?'disabled':''}>‹</button>
     <img class="lbimg" src="${pthumb(p,'preview')}" title="Right-click: open in Pixelmator…"><button class="lbn" ${n<2?'disabled':''}>›</button></div>
-   <div class="lbinfo"><b>${LB.i+1} / ${n}</b> · ${esc(p.stem)} <span class="sub">${esc(p.shoot)} · ${p.score}/10${p.role?' · '+esc(p.role):''}</span>
+   <div class="lbinfo"><b>${LB.i+1} / ${n}</b> · ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${AUTHOR?'':` · ${p.score}/10${p.role?' · '+esc(p.role):''}`}</span>
     ${p.subject?`<div>${esc(p.subject)}</div>`:''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</div>
    <div class="lbstrip">${LB.photos.map((q,k)=>`<img data-n="${k}" class="${k===LB.i?'on':''}" src="${pthumb(q)}">`).join('')}</div>`;
 }
@@ -4374,7 +4460,7 @@ async function openPicker(id){
   let d;try{d=await api('/api/set-candidates',{name:PRJ.name,set:id});}catch(e){toast(e.message);el.style.display='none';return;}
   const so=d.set_o,fits=p=>!so||!p.o||p.o==='s'||p.o===so,other=so==='h'?'竖图':'横图';let all=false;
   const draw=f=>{const list=d.photos.filter(p=>(all||fits(p))&&(!f||(p.subject+' '+p.tags.join(' ')+' '+p.shoot).includes(f)));
-    el.querySelector('.pkgrid').innerHTML=list.map(p=>`<div class="pkit" data-id="${esc(p.id)}" title="${esc(p.subject)}"><img src="${pthumb(p)}">${fits(p)?'':`<span class="ori">${p.o==='h'?'横':'竖'}</span>`}<div class="sub">${p.score}/10 · ${esc(p.tags.slice(0,3).join(' · '))}</div></div>`).join('')||'<div class="sub">No match.</div>';};
+    el.querySelector('.pkgrid').innerHTML=list.map(p=>`<div class="pkit" data-id="${esc(p.id)}" title="${esc(p.subject)}"><img src="${pthumb(p)}">${fits(p)?'':`<span class="ori">${p.o==='h'?'横':'竖'}</span>`}<div class="sub">${AUTHOR?esc(p.shoot):p.score+'/10 · '+esc(p.tags.slice(0,3).join(' · '))}</div></div>`).join('')||'<div class="sub">No match.</div>';};
   const nOther=d.photos.filter(p=>!fits(p)).length;
   el.innerHTML=`<div class="pkbox"><div class="bar-row"><b>➕ Add photos</b><span class="sub">${so?`这组是${so==='h'?'横图':'竖图'} – 只列同方向的 · `:''}best matches first · click to add</span>
     ${so&&nOther?`<label class="sub"><input type="checkbox" id="pkall"> 也显示${other} (${nOther})</label>`:''}
@@ -4410,10 +4496,11 @@ function bindCards(root){
     if(dis)dis.onclick=()=>api('/api/project',{name:P.name,dislike_roll:id}).then(()=>{card.remove();dropFromFeed(id);toast('Won’t show this combination again');}).catch(e=>toast(e.message));
     if(q('.post'))q('.post').onclick=()=>{const url=askLink();if(url!==null)upd({post:id,url}).then(()=>toast('Marked as posted'));};
     if(q('.skip'))q('.skip').onclick=()=>upd({skip:id});
+    if(q('.txt'))q('.txt').onclick=()=>editText(id);
     if(q('.copy'))q('.copy').onclick=()=>{const t=q('.cap').innerText;navigator.clipboard.writeText(t).then(()=>toast('Copied'),()=>toast('Copy failed'));};
     if(q('.fill'))q('.fill').onclick=()=>editSet(id,'fill').then(s=>s&&toast('补全 – your photos kept, the rest drawn to match'));
     if(q('.addp'))q('.addp').onclick=()=>openPicker(id);
-    if(q('.aifill'))q('.aifill').onclick=()=>{const idea=prompt('🧠 AI 补全 – 这一组想讲什么？\n例：「从白天走到天黑，最后一张要有江之岛灯塔」「以人物背影开头，结尾留一张空镜」\n（留空 = 让 AI 自己补得更完整）\nYour own photos stay; photos marked 补 can be replaced. Costs a few cents.',(PRJ.suggestions.concat(PRJ.roll||[]).find(x=>x.id===id)||{}).fill_idea||'');
+    if(q('.aifill'))q('.aifill').onclick=()=>{const idea=prompt('🧠 AI 补全 – 这一组想讲什么？\n例：「从白天走到天黑，最后一张要有江之岛灯塔」「以人物背影开头，结尾留一张空镜」\n（留空 = 让 AI 自己补得更完整）\nYour own photos stay; photos marked 补 can be replaced. Costs a few cents.',(()=>{const x=PRJ.suggestions.concat(PRJ.roll||[]).find(x=>x.id===id)||{};return x.fill_idea||x.intent||'';})());
       if(idea===null)return;api('/api/ai-fill',{name:P.name,set:id,idea}).then(a=>{toast('🧠 AI 补全 is working – keep browsing, you’ll get a message when it’s done');watchJob(a);aiPoll();}).catch(e=>toast(e.message));};
     let dragFrom=null;const box=card.querySelector('.simgs');
     box.querySelectorAll('figure[draggable="true"]').forEach(f=>{
@@ -4839,6 +4926,7 @@ async function photoMenu(e,ph,setId,opts={}){
   pmenu(e,ph.stem,[
     ...(setId?[['✕ 从这组剔除 · Remove from this set',()=>editSet(setId,'remove',ph.id).then(s=>{if(s&&opts.removed)opts.removed(s);})],null]:[]),
     ...oi,null,
+    ...(AUTHOR?[['✍️ 以这张开始新的一篇',()=>{if(opts.close)opts.close();authorNew(ph.id);}],null]:[]),
     ['Mark this photo as posted…',()=>postPhotos(P.name,[ph.id],()=>{if(opts.close)opts.close();openProject(P.name);})],
     ['Already posted – add to an earlier post…',()=>pickPost(P,ph.id)],null,
     ['Open in shoot',go]]);
@@ -4875,6 +4963,61 @@ function loadFonts(){
   return FONTS_P;
 }
 function fontNote(){return FONT_OK===false?' ⚠ Noto Serif CJK SC didn’t load – this preview uses a fallback font.':'';}
+/* ------------------------------------------------ ✍️ 作者模式: a post starts from one photo you choose and one sentence */
+let AUTHOR=false;
+const rollLabel=()=>AUTHOR?'🎲 灵感':'🎲 摇一摇';
+async function authorNew(preset){
+  if(preset){const intent=prompt('✍️ 这一篇你想说什么？\n一句话就好，比如「傍晚大家都不想回家」。它会写在卡片最上面，也是封面副标题的初稿。','');
+    if(intent===null)return;return startAuthor(preset,intent);}
+  let el=$('#pk');if(!el){el=document.createElement('div');el.id='pk';document.body.appendChild(el);}
+  el.innerHTML='<div class="pkbox"><div class="sub">Loading…</div></div>';el.style.display='flex';
+  let d;try{d=await api('/api/author-pool?name='+encodeURIComponent(PRJ.name));}catch(e){toast(e.message);el.style.display='none';return;}
+  let only=d.photos.some(p=>p.picked),sel=null;
+  const draw=()=>{const f=el.querySelector('#anf').value.trim();let last='';
+    const list=d.photos.filter(p=>(!only||p.picked)&&(!f||(p.shoot+' '+p.stem).includes(f)));
+    el.querySelector('.pkgrid').innerHTML=list.map(p=>{const h=p.shoot!==last?`<div class="pkhd">${esc(p.shoot)}</div>`:'';last=p.shoot;
+      return h+`<div class="pkit${sel===p.id?' on':''}" data-id="${esc(p.id)}"><img loading="lazy" src="${pthumb(p)}">${p.busy?'<span class="ori" style="background:#bdbdbd">已在待修图</span>':''}<div class="sub">${esc(p.stem)}</div></div>`;}).join('')||'<div class="sub">No photos.</div>';};
+  el.innerHTML=`<div class="pkbox"><div class="bar-row"><b>✍️ 新的一篇 · 从一张照片开始</b><span class="sub">选一张你真正有感觉的照片</span>
+    <label class="sub"><input type="checkbox" id="anpk" ${only?'checked':''}> 只看 Pick 过的</label>
+    <input id="anf" placeholder="filter: 1122, 鵠沼…" style="margin-left:auto"><button id="anx">Cancel</button></div>
+    <div class="pkgrid"></div>
+    <div class="anfoot"><img id="anprev" style="display:none"><div style="flex:1;display:flex;flex-direction:column;gap:6px">
+      <textarea id="anint" rows="2" placeholder="这一篇你想说什么？一句话就好，比如「傍晚大家都不想回家」——它会写在卡片最上面，也是封面副标题的初稿"></textarea>
+      <div class="bar-row"><button id="ango" class="primary" disabled>开始这一篇 →</button><span class="sub" id="anmsg">先选一张照片</span></div></div></div></div>`;
+  draw();
+  el.querySelector('#anf').oninput=draw;
+  el.querySelector('#anpk').onchange=e=>{only=e.target.checked;draw();};
+  el.querySelector('#anx').onclick=()=>el.style.display='none';
+  el.onclick=e=>{if(e.target===el){el.style.display='none';return;}const it=e.target.closest('.pkit');if(!it)return;
+    sel=it.dataset.id;const p=d.photos.find(x=>x.id===sel);el.querySelectorAll('.pkit.on').forEach(x=>x.classList.remove('on'));it.classList.add('on');
+    const pv=el.querySelector('#anprev');pv.src=pthumb(p,'preview');pv.style.display='';el.querySelector('#ango').disabled=false;
+    el.querySelector('#anmsg').textContent=p.stem+' · '+p.shoot+(p.busy?' – 这张已经在另一组待修图里了':'');el.querySelector('#anint').focus();};
+  el.querySelector('#ango').onclick=()=>{if(sel){el.style.display='none';startAuthor(sel,el.querySelector('#anint').value);}};
+}
+function startAuthor(photo,intent){
+  return api('/api/author-new',{name:PRJ.name,photo,intent}).then(async s=>{
+    await openProject(PRJ.name);setTab('queued');
+    const c=app.querySelector(`.sug[data-id="${s.id}"]`);if(c)c.scrollIntoView({block:'center'});
+    toast('新的一篇开始了 – 现在挑其余的照片',3500);openPicker(s.id);}).catch(e=>toast(e.message));
+}
+/* your own words for a post – title, body, tags (and the sentence it is about) */
+function editText(id){
+  const s=PRJ.suggestions.find(x=>x.id===id)||(PRJ.roll||[]).find(x=>x.id===id);if(!s)return;
+  let el=$('#pk');if(!el){el=document.createElement('div');el.id='pk';document.body.appendChild(el);}
+  el.style.display='flex';
+  el.innerHTML=`<div class="pkbox tebox"><div class="bar-row"><b>✏️ 文案</b><span class="sub">你自己的话 · 导出时写进 小红书/…_caption.txt</span><button id="tex" style="margin-left:auto">Cancel</button><button id="tesave" class="primary">Save</button></div>
+    ${s.source==='author'?`<label class="sub">这一篇想说的话</label><input id="te_int" value="${esc(s.intent||'')}">`:''}
+    <label class="sub">小红书标题 <span id="te_n"></span></label><input id="te_title" value="${esc(s.title||'')}" placeholder="≤20 字，不带编号">
+    <label class="sub">正文</label><textarea id="te_cap" rows="12">${esc(s.caption||'')}</textarea>
+    <label class="sub">标签</label><input id="te_tags" value="${esc((s.tags||[]).join(' '))}" placeholder="#湘南101 #江之岛 …"></div>`;
+  const n=()=>{const v=[...el.querySelector('#te_title').value].length;el.querySelector('#te_n').textContent=`${v}/20`;el.querySelector('#te_n').style.color=v>20?'#ff8a65':'';};
+  n();el.querySelector('#te_title').oninput=n;
+  el.onclick=e=>{if(e.target===el)el.style.display='none';};
+  el.querySelector('#tex').onclick=()=>el.style.display='none';
+  el.querySelector('#tesave').onclick=()=>{const b={name:PRJ.name,set:id,title:el.querySelector('#te_title').value,caption:el.querySelector('#te_cap').value,tags:el.querySelector('#te_tags').value};
+    const i=el.querySelector('#te_int');if(i)b.intent=i.value;
+    api('/api/set-text',b).then(s2=>{el.style.display='none';replaceSet(s2);toast('Saved');const vo=$('#ver');if(vo&&vo.style.display==='flex'&&vo.dataset.set===id)refreshVersions(id,true);}).catch(e=>toast(e.message));};
+}
 function pickPost(P,pid){
   if(!P.posted.length){postPhotos(P.name,[pid],()=>openProject(P.name));return;}
   const list=P.posted.slice(0,15).map((x,i)=>`${i+1}. ${x.title||x.url||'(untitled)'} (${new Date(x.time*1000).toLocaleDateString()})`).join('\n');
@@ -4882,6 +5025,7 @@ function pickPost(P,pid){
   api('/api/project',{name:P.name,merge_into:x.time,ids:[pid]}).then(()=>{toast('Added to post');openProject(P.name);}).catch(e=>toast(e.message));}
 function sug(s,kind){
   const has=!!(s.caption||s.title);
+  const capBtns=(has?'<button class="copy">Copy text</button>':'')+(AUTHOR||s.source==='author'||has?'':'<button class="write">✍️ Write caption (AI)</button>')+'<button class="txt" title="Write or edit the title and text yourself">✏️ 文案</button>';
   const ors=s.photos.map(p=>p.o||''),nh=ors.filter(o=>o==='h').length,nv=ors.filter(o=>o==='v').length,mixed=nh>0&&nv>0;
   const cap=`${s.title||''}\n\n${s.caption||''}\n\n${(s.tags||[]).join(' ')}`;
   const tagline=p=>p.tags&&p.tags.length?`<div class="sub">${p.tags.map(esc).join(' · ')}</div>`:'';
@@ -4892,12 +5036,12 @@ function sug(s,kind){
     :kind==='ai'
     ?`<button class="queue primary">✅ 满意 · 待修图发布</button>${has?'<button class="copy">Copy text</button>':''}<button class="trash" title="Move to the bin – you can restore it later">🗑 移到回收站</button>`
     :kind==='ready'
-    ?`<button class="vers primary">🛠 版本与导出</button>${has?'<button class="copy">Copy text</button>':'<button class="write">✍️ Write caption (AI)</button>'}<button class="post">Mark as posted</button><button class="toqueued" title="Back to 待修图发布">↩︎ 待修图</button>`
-    :`${(()=>{const st=Object.values(s.edit_state||{}),n=st.filter(x=>x==='done').length;return st.length?`<button class="toready${n===st.length?' primary':''}" title="${n}/${st.length} edited">🖼 进入成图 · ${n}/${st.length}</button>`:'';})()}${has?'<button class="copy">Copy text</button>':'<button class="write">✍️ Write caption (AI)</button>'}<button class="post">Mark as posted</button><button class="unqueue" title="Shuffle sets go back to 🎲; AI sets go back to 🧠 AI 推荐">Move out</button><button class="trash" title="Move to the bin – you can restore it later">🗑</button>`;
-  const edit=kind==='trash'?'':`<button class="fill" title="Keep your photos and fill the set back up with matching ones (free). Again = new picks.">🔁 补全</button><button class="addp" title="Pick photos to add (free)">➕ 加照片</button><button class="aifill" title="Tell AI your idea; it looks at your photos and fills the set (a few cents)">🧠 AI 补全</button>`;
+    ?`<button class="vers primary">🛠 版本与导出</button>${capBtns}<button class="post">Mark as posted</button><button class="toqueued" title="Back to 待修图发布">↩︎ 待修图</button>`
+    :`${(()=>{const st=Object.values(s.edit_state||{}),n=st.filter(x=>x==='done').length;return st.length?`<button class="toready${n===st.length?' primary':''}" title="${n}/${st.length} edited">🖼 进入成图 · ${n}/${st.length}</button>`:'';})()}${capBtns}<button class="post">Mark as posted</button>${s.source==='author'?'':'<button class="unqueue" title="Shuffle sets go back to 🎲; AI sets go back to 🧠 AI 推荐">Move out</button>'}<button class="trash" title="Move to the bin – you can restore it later">🗑</button>`;
+  const edit=kind==='trash'?'':AUTHOR?'<button class="addp primary" title="Pick the other photos yourself">➕ 挑照片</button><button class="aifill" title="Tell AI what you want to say; it suggests photos that fit (a few cents)">🧠 帮我找几张</button>':`<button class="fill" title="Keep your photos and fill the set back up with matching ones (free). Again = new picks.">🔁 补全</button><button class="addp" title="Pick photos to add (free)">➕ 加照片</button><button class="aifill" title="Tell AI your idea; it looks at your photos and fills the set (a few cents)">🧠 AI 补全</button>`;
   return `<div class="sug${kind==='roll'?' roll':''}" data-id="${s.id}" data-kind="${kind}">
-   <div class="simgs">${s.photos.map((p,i)=>`<figure draggable="${kind==='trash'?'false':'true'}" data-pid="${esc(p.id)}"><div class="fw"><img draggable="false" loading="lazy" data-sh="${esc(p.shoot)}" data-st="${esc(p.stem)}" data-id="${esc(p.id)}" src="${pthumb(p,'preview')}" title="Click: view this set large · Right-click: more"><button class="rm" data-rm="${esc(p.id)}" title="Remove from this set">✕</button>${mixed&&(p.o==='h'||p.o==='v')?`<span class="ori">${p.o==='h'?'横':'竖'}</span>`:''}${s.edit_state&&s.edit_state[p.id]?`<span class="est ${STATE_LBL[s.edit_state[p.id]][1]}">${STATE_LBL[s.edit_state[p.id]][0]}</span>`:''}${p.auto?`<button class="pin" data-pin="${esc(p.id)}" title="Added by 补全 – click to keep it when you 补全 again">补 · 📌 keep</button>`:''}</div><figcaption><b>${i+1}</b> ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${p.picked?' · <span style="color:var(--pick)">picked</span>':''} · ${p.score}/10${p.role?' · '+esc(p.role):''}</span>${p.subject&&kind==='roll'?`<div>${esc(p.subject)}</div>`:''}${kind==='roll'?tagline(p):''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</figcaption></figure>`).join('')}</div>
-   <div class="stxt"><div class="theme">${kind==='roll'?(s.mode==='contrast'?'🎲 对比 · ':'🎲 ')+'':''}${esc(s.theme||'')}</div>${s.removed?`<div class="sub" style="color:var(--edit)">${s.removed} photo${s.removed>1?'s':''} already posted – removed from this set</div>`:''}${mixed&&kind!=='trash'?`<div class="owarn">⚠ 横竖混在一起（横 ${nh} · 竖 ${nv}）– 一组最好统一方向：✕ 剔除少数方向的，再 🔁 补全（只会补同方向的）</div>`:''}<div class="sub">${esc(s.why||'')}</div>
+   <div class="simgs">${s.photos.map((p,i)=>`<figure draggable="${kind==='trash'?'false':'true'}" data-pid="${esc(p.id)}"><div class="fw"><img draggable="false" loading="lazy" data-sh="${esc(p.shoot)}" data-st="${esc(p.stem)}" data-id="${esc(p.id)}" src="${pthumb(p,'preview')}" title="Click: view this set large · Right-click: more"><button class="rm" data-rm="${esc(p.id)}" title="Remove from this set">✕</button>${mixed&&(p.o==='h'||p.o==='v')?`<span class="ori">${p.o==='h'?'横':'竖'}</span>`:''}${s.edit_state&&s.edit_state[p.id]?`<span class="est ${STATE_LBL[s.edit_state[p.id]][1]}">${STATE_LBL[s.edit_state[p.id]][0]}</span>`:''}${p.auto?`<button class="pin" data-pin="${esc(p.id)}" title="Added by 补全 – click to keep it when you 补全 again">补 · 📌 keep</button>`:''}</div><figcaption><b>${i+1}</b> ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${p.picked?' · <span style="color:var(--pick)">picked</span>':''}${AUTHOR?'':` · ${p.score}/10${p.role?' · '+esc(p.role):''}`}</span>${p.subject&&kind==='roll'?`<div>${esc(p.subject)}</div>`:''}${kind==='roll'?tagline(p):''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</figcaption></figure>`).join('')}</div>
+   <div class="stxt">${s.intent?`<div class="intent">「${esc(s.intent)}」</div>`:`<div class="theme">${kind==='roll'?(s.mode==='contrast'?'🎲 对比 · ':'🎲 ')+'':''}${esc(s.theme||'')}</div>`}${s.removed?`<div class="sub" style="color:var(--edit)">${s.removed} photo${s.removed>1?'s':''} already posted – removed from this set</div>`:''}${mixed&&kind!=='trash'?`<div class="owarn">⚠ 横竖混在一起（横 ${nh} · 竖 ${nv}）– 一组最好统一方向：✕ 剔除少数方向的，再 🔁 补全（只会补同方向的）</div>`:''}${s.why?`<div class="sub">${esc(s.why)}</div>`:''}
     ${has?`<div class="cap">${esc(cap)}</div>`:''}
     <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">${btns}</div>
     <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">${edit}</div></div>

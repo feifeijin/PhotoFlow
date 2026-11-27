@@ -41,6 +41,7 @@ PhotoFlow 负责把这个循环可视化、记录每张照片的修图和导出�
   - 平台版本与导出：`PLATFORMS`、`set_version()`、`render_version()`、`export_set()`（不需要裁切的 JPEG 用 `export_version()` 原样复制，不二次压缩）
   - 照片方向（横/竖）：`photo_orient()` 读 EXIF 尺寸+旋转，`_compat()` 保证一组只用同一方向；🎲 范围（只 Pick / 全部）：`pool_ok()`
   - 修图状态自动刷新：页面每 4 秒和切回窗口时请求 `/api/edit-states`
+  - ✍️ 作者模式（项目设置 `mode`）：一篇从一张照片 + 一句话开始（`author_new()`），其余照片自己挑；分数和 AI 配组隐藏，AI 不写副标题和正文，文案自己写（`set_text()`）
   - 封面/信息卡模板：`TEMPLATE_SHONAN`、`project_template()`、`save_render()`
   - 路由在 `class Handler` 的 `do_GET` / `do_POST` 里（`/api/...`、`/img`、`/video` 等）
 - `render.js`：JXA 脚本，用 ImageIO 做全分辨率裁切/转换，保留 ICC。
