@@ -9,6 +9,7 @@ Also watches /Volumes and imports new files from camera cards into 01_Import.
 import base64
 import hashlib
 import math
+import operator
 import json
 import os
 import re
@@ -3915,14 +3916,12 @@ def set_text(name, set_id, body):
 
 
 # ---------------------------------------------------------------- ⧉ similar photos stacked (only a record – files are never touched)
-# Photos of the same shoot taken a few seconds apart that look alike (a tiny "difference hash" of the thumbnail)
-# form a stack. One photo stands for the stack (your pick, else the best AI score, else the first); 🎲 and AI only
+# Photos of the same shoot, same orientation, taken within 5 minutes that look alike (layout, outlines and colours of a
+# 32×32 version of the thumbnail) form a stack. One photo stands for the stack (your pick, else the best AI score, else the first); 🎲 and AI only
 # use that one. You can choose the cover, merge photos into a stack, or take them out.
 FP_FILE = os.path.join(CACHE, "fingerprints.json")
 FP = {"hash": None, "running": False, "done": 0, "total": 0}
 FP_LOCK = threading.Lock()
-STACK_SECONDS = 15   # taken within this many seconds of the previous photo …
-STACK_BITS = 12      # … and fingerprints differ in at most this many of 64 bits
 
 
 def _fp_hashes():
@@ -3936,39 +3935,42 @@ def _fp_hashes():
         return FP["hash"]
 
 
-def _dhash_bmp(b):
-    """64-bit difference hash from a 9×8 (or 8×9, when sips turned the photo upright) 24/32-bit BMP."""
+STACK_SPAN = 300            # a stack covers at most 5 minutes, counted from its first photo
+STACK_CORR = 0.55           # brightness layout alike (correlation of a 32×32 grey version)
+STACK_EDGE = (0.12, 0.10)   # outlines alike: needed edge correlation = a + b × (time since the first photo / 5 min)
+STACK_COLOR = 35            # colours alike: mean difference of 4×4 regions (0–255)
+FP_VERSION = 2
+
+
+def _fp_from_bmp(b):
+    """32×32 grey (base64) + 4×4 colour layout from a BMP written by sips."""
     off = struct.unpack("<I", b[10:14])[0]
     w, h = struct.unpack("<ii", b[18:26])
     bpp = struct.unpack("<H", b[28:30])[0]
-    if (w, abs(h)) not in ((9, 8), (8, 9)) or bpp not in (24, 32):
+    if w < 8 or abs(h) < 8 or bpp not in (24, 32):
         return None
     step, rows = bpp // 8, abs(h)
     row = (w * step + 3) & ~3
-    grid = []
+    grey, rgb = bytearray(), []
     for y in range(rows):
         r = y if h < 0 else rows - 1 - y
-        line = []
         for x in range(w):
             i = off + r * row + x * step
-            line.append(0.299 * b[i + 2] + 0.587 * b[i + 1] + 0.114 * b[i])
-        grid.append(line)
-    bits = 0
-    if w == 9:   # left/right differences
-        for y in range(8):
-            for x in range(8):
-                bits = (bits << 1) | (grid[y][x] > grid[y][x + 1])
-    else:        # top/bottom differences
-        for x in range(8):
-            for y in range(8):
-                bits = (bits << 1) | (grid[y][x] > grid[y + 1][x])
-    return "%016x" % bits
+            R, G, B = b[i + 2], b[i + 1], b[i]
+            grey.append(int(0.299 * R + 0.587 * G + 0.114 * B))
+            rgb.append((R, G, B))
+    col = []
+    for by in range(4):
+        for bx in range(4):
+            cells = [rgb[y * w + x] for y in range(by * rows // 4, (by + 1) * rows // 4) for x in range(bx * w // 4, (bx + 1) * w // 4)]
+            col += [round(sum(c[k] for c in cells) / len(cells)) for k in range(3)]
+    return {"v": FP_VERSION, "w": w, "h": rows, "g": base64.b64encode(bytes(grey)).decode("ascii"), "c": col}
 
 
 def ensure_fingerprints(photos):
-    """Compute missing fingerprints in the background (first time ~1 min for a big project)."""
+    """Compute missing fingerprints in the background (first time ~10 s for a big project)."""
     hashes = _fp_hashes()
-    todo = [p for p in photos if p["id"] not in hashes]
+    todo = [p for p in photos if not (isinstance(hashes.get(p["id"]), dict) and hashes[p["id"]].get("v") == FP_VERSION)]
     with FP_LOCK:
         if FP["running"] or not todo or not HAVE_SIPS:
             return
@@ -3980,44 +3982,39 @@ def ensure_fingerprints(photos):
             for i in range(0, len(todo), 40):
                 chunk = todo[i:i + 40]
                 shutil.rmtree(tmp, ignore_errors=True)
-                os.makedirs(tmp, exist_ok=True)
-                src = {}
-                for p in chunk:
+                out = os.path.join(tmp, "out")
+                os.makedirs(out, exist_ok=True)
+                ins = []
+                for k, p in enumerate(chunk):
                     try:
                         path, data = image_for(p["shoot"], p["stem"], "thumb")
                     except Exception:
                         path, data = None, None
-                    if not path and data:  # no sips thumb – use the bytes we got
-                        path = os.path.join(tmp, "in_%d.jpg" % len(src))
-                        atomic_write(path, data)
-                    if path:
-                        src[p["id"]] = path
-                out = os.path.join(tmp, "out")
-                os.makedirs(out, exist_ok=True)
-                # sips names each output after its input file → give every input a unique name first
-                ins = []
-                for k, (pid, path) in enumerate(src.items()):
-                    link = os.path.join(tmp, "f%03d%s" % (k, os.path.splitext(path)[1] or ".jpg"))
+                    link = os.path.join(tmp, "f%03d.jpg" % k)
                     try:
-                        os.link(path, link)  # a hard link keeps this name (sips names output after a symlink's target)
+                        if path:
+                            os.link(path, link)  # a hard link keeps this name (sips names output after a symlink's target)
+                        elif data:
+                            atomic_write(link, data)
+                        else:
+                            continue
                     except OSError:
                         shutil.copyfile(path, link)
-                    ins.append((pid, link))
+                    ins.append((p["id"], link))
                 if ins:
-                    subprocess.run(["sips", "-s", "format", "bmp", "-z", "8", "9"] + [x for _, x in ins] + ["--out", out],
+                    subprocess.run(["sips", "-s", "format", "bmp", "-z", "32", "32"] + [x for _, x in ins] + ["--out", out],
                                    capture_output=True, timeout=300)
                 new = {}
                 for pid, link in ins:
-                    bmp = os.path.join(out, os.path.splitext(os.path.basename(link))[0] + ".bmp")
                     try:
-                        with open(bmp, "rb") as f:
-                            hsh = _dhash_bmp(f.read())
+                        with open(os.path.join(out, os.path.splitext(os.path.basename(link))[0] + ".bmp"), "rb") as f:
+                            new[pid] = _fp_from_bmp(f.read()) or {"v": FP_VERSION}
                     except (OSError, struct.error, IndexError):
-                        hsh = None
-                    new[pid] = hsh or ""
+                        new[pid] = {"v": FP_VERSION}
                 with FP_LOCK:
                     FP["hash"].update(new)
                     FP["done"] = min(FP["total"], i + len(chunk))
+                    FP["rev"] = FP.get("rev", 0) + 1
                     atomic_write(FP_FILE, json.dumps(FP["hash"]).encode("utf-8"))
         except Exception as e:
             print("fingerprints:", e)
@@ -4028,13 +4025,103 @@ def ensure_fingerprints(photos):
     threading.Thread(target=run, daemon=True).start()
 
 
-def _hamming(a, b):
-    return bin(int(a, 16) ^ int(b, 16)).count("1")
+_FEAT = {}
+
+
+def _features(pid, fp):
+    """(w, z-scored grey, z-scored edges, colour layout) – cached in memory."""
+    if not isinstance(fp, dict) or "g" not in fp:
+        return None
+    key = (pid, fp["g"][:32])
+    f = _FEAT.get(key)
+    if f:
+        return f
+    w, h = fp["w"], fp["h"]
+    g = list(base64.b64decode(fp["g"]))
+    if len(g) != w * h:
+        return None
+
+    def z(v):
+        m = sum(v) / len(v)
+        sd = (sum((x - m) ** 2 for x in v) / len(v)) ** 0.5 or 1
+        return [(x - m) / sd for x in v]
+    zg = z(g)
+    edges = [zg[y * w + x + 1] - zg[y * w + x] for y in range(h) for x in range(w - 1)] + \
+            [zg[(y + 1) * w + x] - zg[y * w + x] for y in range(h - 1) for x in range(w)]
+    f = _FEAT[key] = (w, zg, z(edges), fp["c"])
+    return f
+
+
+def _alike(a, b, span):
+    """Same angle? a, b = features; span = seconds since the stack's first photo."""
+    n = len(a[1])
+    if a[0] != b[0] or n != len(b[1]):
+        return None
+    r = sum(map(operator.mul, a[1], b[1])) / n
+    if r < STACK_CORR:
+        return None
+    cd = sum(abs(x - y) for x, y in zip(a[3], b[3])) / len(a[3])
+    if cd > STACK_COLOR:
+        return None
+    e = sum(map(operator.mul, a[2], b[2])) / len(a[2])
+    if e < STACK_EDGE[0] + STACK_EDGE[1] * min(1, span / STACK_SPAN):
+        return None
+    return r + e
+
+
+_STACK_CACHE = {"key": None, "groups": None}
+
+
+def _auto_stacks(photos, split):
+    """Same shoot, same orientation, within STACK_SPAN of the stack's first photo, and alike the first or the latest photo."""
+    hashes = _fp_hashes()
+    key = (FP.get("rev", 0), len(hashes), tuple(sorted(split)),
+           tuple((p["id"], p.get("t"), p.get("o")) for p in photos if not p["rejected"]))
+    if _STACK_CACHE["key"] == key:
+        return _STACK_CACHE["groups"]
+    by_shoot = {}
+    for p in photos:
+        if not p["rejected"] and p["id"] not in split:
+            by_shoot.setdefault(p["shoot"], []).append(p)
+    groups = []
+    for items in by_shoot.values():
+        items.sort(key=lambda p: (p.get("t") or 0, _num(p["stem"]) or 0, p["stem"]))
+        open_, allc = [], []  # [first photo, its features, members, latest features]
+        for p in items:
+            f = _features(p["id"], hashes.get(p["id"]))
+            t = p.get("t") or 0
+            best = None
+            for c in open_:
+                first = c[0]
+                span = t - (first.get("t") or 0)
+                if span > STACK_SPAN or first.get("o") != p.get("o"):
+                    continue
+                if f is None or c[1] is None:  # no fingerprint yet: only a true burst joins
+                    last = c[2][-1]
+                    if abs(t - (last.get("t") or 0)) <= 1.5 and t:
+                        best = (9, c)
+                    continue
+                for ref in (c[1], c[3]):
+                    s = _alike(ref, f, span) if ref else None
+                    if s is not None and (best is None or s > best[0]):
+                        best = (s, c)
+            if best:
+                c = best[1]
+                c[2].append(p)
+                c[3] = f
+            else:
+                c = [p, f, [p], f]
+                open_.append(c)
+                allc.append(c)
+            open_ = [c for c in open_ if t - (c[0].get("t") or 0) <= STACK_SPAN]
+        groups += [c for c in allc if len(c[2]) > 1]
+    out = [[p["id"] for p in c[2]] for c in groups if len(c[2]) > 1]
+    _STACK_CACHE.update(key=key, groups=out)
+    return out
 
 
 def apply_stacks(proj, photos):
     """Adds stack / rep / n to each photo. Rejected photos are never stacked."""
-    hashes = _fp_hashes()
     split = set(proj.get("stack_split", []))
     covers = proj.get("stack_cover", [])
     parent = {p["id"]: p["id"] for p in photos}
@@ -4049,27 +4136,7 @@ def apply_stacks(proj, photos):
         ra, rb = find(a), find(b)
         if ra != rb:
             parent[max(ra, rb)] = min(ra, rb)
-    by_shoot = {}
-    for p in photos:
-        if not p["rejected"]:
-            by_shoot.setdefault(p["shoot"], []).append(p)
-    for items in by_shoot.values():
-        items.sort(key=lambda p: (p.get("t") or 0, _num(p["stem"]) or 0, p["stem"]))
-        for a, b in zip(items, items[1:]):
-            if a["id"] in split or b["id"] in split:
-                continue
-            ta, tb = a.get("t"), b.get("t")
-            close = abs(tb - ta) <= STACK_SECONDS if ta and tb else \
-                (_num(a["stem"]) is not None and _num(b["stem"]) is not None and abs(_num(a["stem"]) - _num(b["stem"])) <= 2)
-            if not close:
-                continue
-            ha, hb = hashes.get(a["id"]), hashes.get(b["id"])
-            if ha and hb:
-                if _hamming(ha, hb) <= STACK_BITS:
-                    union(a["id"], b["id"])
-            elif ta and tb and abs(tb - ta) <= 1.5:  # no fingerprint yet: only a true burst
-                union(a["id"], b["id"])
-    for ids in proj.get("stack_merge", []):
+    for ids in _auto_stacks(photos, split) + proj.get("stack_merge", []):
         ids = [i for i in ids if i in parent]
         for a, b in zip(ids, ids[1:]):
             union(a, b)
