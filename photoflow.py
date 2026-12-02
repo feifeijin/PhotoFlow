@@ -1996,6 +1996,7 @@ AI = {"running": False, "step": "", "done": 0, "total": 0, "error": None, "proje
 
 def _suggest_work(name, k=3, mode="suggest"):
     """One AI run: analyse new photos, then (mode "suggest") build k new sets. Returns how many sets were made."""
+    mine = [0.0]  # this run's own cost (several runs can be going at once)
     with PROJ_LOCK:
         pr = load_projects()
         pname, proj = get_project(pr, name)
@@ -2036,6 +2037,7 @@ def _suggest_work(name, k=3, mode="suggest"):
         res, cost = claude_json(with_rules(SCORE_PROMPT.format(brief=brief, source=source), proj), d,
                                 model=SCORE_MODEL, effort="low")
         AI["cost"] += cost or 0
+        mine[0] += cost or 0
         for r in res.get("photos", []):
             p = ids.get(str(r.get("id", "")).replace(".jpg", ""))
             if p:
@@ -2053,7 +2055,7 @@ def _suggest_work(name, k=3, mode="suggest"):
         with PROJ_LOCK:
             pr = load_projects()
             pr[pname].setdefault("runs", []).append({"time": time.time(), "mode": "analyze",
-                                                     "scored": len(todo), "cost": round(AI["cost"], 4)})
+                                                     "scored": len(todo), "cost": round(mine[0], 4)})
             save_projects(pr)
         AI.update(done=AI["total"], step="Analysed %d photos" % len(todo))
         shutil.rmtree(run_dir, ignore_errors=True)
@@ -2095,6 +2097,7 @@ def _suggest_work(name, k=3, mode="suggest"):
                                                   info="\n".join(info), posted=posted), proj, True), d,
                             model=COMPOSE_MODEL)
     AI["cost"] += cost or 0
+    mine[0] += cost or 0
     new = []
     for post in res.get("posts", []):
         ps = [ids[x.replace(".jpg", "")] for x in post.get("photos", []) if x.replace(".jpg", "") in ids]
@@ -2119,7 +2122,7 @@ def _suggest_work(name, k=3, mode="suggest"):
         pr = load_projects()
         pr[pname]["suggestions"] = new + pr[pname]["suggestions"]  # keep every earlier set
         pr[pname].setdefault("runs", []).append({"time": time.time(), "mode": "suggest",
-                                                 "scored": len(todo), "cost": round(AI["cost"], 4)})
+                                                 "scored": len(todo), "cost": round(mine[0], 4)})
         save_projects(pr)
     AI["done"] = AI["total"]
     AI["step"] = "Done – %d new ideas" % len(new)
@@ -2205,14 +2208,20 @@ def ai_batch(name, rounds=BATCH_MAX, workers=4, k=3, cap=None, week_cap=None):
         if not u.get("ok"):
             return ""  # can't read it right now – the plan's own limit still stops the run
         AI["usage"] = u
-        flying = st["started"] - st["done"] + 1
+        # usage so far = finished rounds + part of the rounds still running (count those as half done)
+        inflight = st["started"] - st["done"]
+        units = st["done"] + 0.5 * inflight
+        ahead = 0.5 * inflight + 1  # what the running rounds still need + the round about to start
+
+        def per_round(now, start, default):
+            d = now - start
+            return max(default / 5, d / units) if units >= 1 and d > 0 else default
         if cap:
-            per = max(0.5, (u["session"] - u0["session"]) / st["done"]) if st["done"] else 1.5
-            if u["session"] + per * flying > cap:
+            if u["session"] + per_round(u["session"], u0["session"], 1.5) * ahead > cap:
                 return "reached your %d%% cap of the 5-hour limit (now %d%%)" % (cap, u["session"])
         if week_cap and u.get("week") is not None:
-            perw = max(0.2, (u["week"] - (u0.get("week") or 0)) / st["done"]) if st["done"] else 0.5
-            if u["week"] + perw * flying > week_cap:
+            perw = per_round(u["week"], u0.get("week") or 0, 0.5)
+            if u["week"] + perw * ahead > week_cap:
                 return "reached your %d%% cap of the weekly limit (now %d%%)" % (week_cap, u["week"])
         return ""
 
@@ -3863,6 +3872,33 @@ def set_text(name, set_id, body):
         return with_orient([dict(s)])[0]
 
 
+
+# ---------------------------------------------------------------- 📷 全部照片: every photo of the project
+def project_photo_list(name):
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+    photos, _ = project_photos(proj)
+    scores = proj["scores"]
+    where = {}
+    for x in proj["suggestions"]:
+        if x.get("trashed") or x.get("status") not in ("queued", "ready"):
+            continue
+        for ph in x["photos"]:
+            if x["status"] == "ready" or ph["id"] not in where:
+                where[ph["id"]] = x["status"]
+    idx = edit_index()
+    out = []
+    for ph in photos:
+        sc = scores.get(ph["id"], {})
+        out.append({"id": ph["id"], "shoot": ph["shoot"], "stem": ph["stem"], "date": ph["date"],
+                    "picked": ph["picked"], "rejected": ph["rejected"], "posted": ph["posted"], "o": ph["o"],
+                    "score": sc.get("score"), "subject": sc.get("subject", ""), "role": sc.get("role", ""),
+                    "edit": sc.get("note", ""), "tags": sorted(derived_tags(sc)) if sc else [],
+                    "set": where.get(ph["id"], ""), "state": photo_edit_state(ph["stem"], idx)[0]})
+    out.sort(key=lambda x: (-int(x["date"] or 0), x["shoot"], x["stem"]))
+    return {"photos": out}
+
 # ---------------------------------------------------------------- server
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -3972,6 +4008,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(job or {"error": "no job"}, 200 if job else 404)
             elif u.path == "/api/template":
                 self.json(template_payload(q.get("name", "")))
+            elif u.path == "/api/project-photos":
+                self.json(project_photo_list(q.get("name", "")))
             elif u.path == "/api/usage":
                 self.json(claude_usage(max(0, min(600, float(q.get("age", 60))))))
             elif u.path == "/api/author-pool":
@@ -4394,6 +4432,19 @@ span.st-raw,span.st-editing,span.st-done{padding:0 5px;border-radius:3px;font-si
 #pk .tebox input{width:100%}
 #pk .tebox select{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:5px 8px;width:90px}
 .lbkeys{opacity:.55;margin:-2px 0 6px;font-size:11px}
+.phbar{margin:8px 0 4px;flex-wrap:wrap}
+#phq{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:5px 8px;width:240px;margin-left:auto}
+.phhd{margin:16px 0 6px;font-weight:600}
+.phgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:6px}
+.phit{position:relative;cursor:pointer;border-radius:6px;overflow:hidden;background:#000;aspect-ratio:1}
+.phit img{width:100%;height:100%;object-fit:cover;display:block;transition:opacity .15s}
+.phit:hover img{opacity:.85}
+.phtags{position:absolute;left:4px;bottom:4px;right:4px;display:flex;gap:3px;flex-wrap:wrap}
+.phtags span{font-size:10px;font-weight:700;padding:0 5px;border-radius:3px;background:rgba(0,0,0,.7);color:#fff;line-height:16px}
+.phtags .pk{background:var(--pick);color:#05210e}
+.phtags .rj{background:#ff6b6b;color:#000}
+.phtags .dn{background:#5ab0ff;color:#001}
+.phtags .ed{background:var(--edit);color:#000}
 </style></head><body><div id="app"></div><div class="toast" id="toast"></div>
 <script>
 const $=(s,e=document)=>e.querySelector(s);
@@ -4525,6 +4576,7 @@ async function openProject(name){
    <div class="sub" style="margin-top:6px${AUTHOR?';display:none':''}">🎲 摇一摇: just scroll down – more sets load by themselves, built on this Mac from the saved analysis (no AI, no cost). 👍 saves a set and teaches it what you like; 👎 never shows that combination again. ✍️ asks AI for a caption only for sets you keep.${P.runs.length?'<br>Recent AI runs: '+P.runs.map(r=>`${new Date(r.time*1000).toLocaleDateString()} ${r.mode||'suggest'}${r.scored?' '+r.scored+' new':''} · $${(r.cost||0).toFixed(2)}`).join(' · '):''}</div>
    <div class="tabs" id="ptabs">
     <button data-t="roll">${rollLabel()}</button>
+    <button data-t="photos">📷 全部照片 <span class="n">${c.photos}</span></button>
     <button data-t="queued">✅ 待修图发布 <span class="n">${P.suggestions.filter(x=>x.status==='queued').length}</span></button>
     <button data-t="ready">🖼 成图 <span class="n">${P.suggestions.filter(x=>x.status==='ready').length}</span></button>
     <button data-t="ai" ${AUTHOR?'style="display:none"':''}>🧠 AI 推荐 <span class="n">${P.suggestions.filter(x=>x.status!=='queued'&&x.status!=='ready').length}</span></button>
@@ -4539,6 +4591,10 @@ async function openProject(name){
     <button id="clearroll" class="sub" style="margin-left:auto" title="Remove all shuffled sets from this page">🧹 清空摇过的</button></div>
    <div id="hint"></div>
    <div id="rollbox" class="sugs"></div>
+   </div>
+   <div class="pane" data-p="photos">
+   <div id="phbar" class="bar-row phbar"></div>
+   <div id="phgrid"></div>
    </div>
    <div class="pane" data-p="queued">
    <div class="sub">Sets you're happy with. Their photos are left out of 🎲 and AI regrouping until you post them or move the set out.</div>
@@ -4639,6 +4695,7 @@ function setTab(t){const prev=PTAB,d=app.querySelector('.dash'),y=d?d.scrollTop:
     const s=savedScroll(PRJ.name,t),tb=$('#ptabs'),top=tb&&tb.previousElementSibling?tb.previousElementSibling.getBoundingClientRect().bottom-d.getBoundingClientRect().top+y:0;
     d.scrollTop=s!=null?s:(y>top?top:y);}
   if(t==='settings')loadTemplatePanel();
+  if(t==='photos')loadPhotos();
   if(t==='roll')setTimeout(()=>{const el=$('#more'),root=app.querySelector('.dash');if(el&&root&&el.getBoundingClientRect().top<root.clientHeight+1600)loadMore();},0);}
 function batchHTML(b,i){
   const head=i===0?'':`<div class="bhd more">· · · ${new Date(b.t).toLocaleString([], {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}</div>`;
@@ -4695,10 +4752,11 @@ function drawLB(){
   el.innerHTML=`<button class="lbx" title="Close (Esc · or click the dark background)">✕</button>
    <div class="lbmain"><button class="lbp" ${n<2?'disabled':''}>‹</button>
     <img class="lbimg" src="${pthumb(p,'preview')}" title="Right-click: open in Pixelmator…"><button class="lbn" ${n<2?'disabled':''}>›</button></div>
-   <div class="lbinfo"><b>${LB.i+1} / ${n}</b> · ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${AUTHOR?'':` · ${p.score}/10${p.role?' · '+esc(p.role):''}`}</span>
+   <div class="lbinfo"><b>${LB.i+1} / ${n}</b> · ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${AUTHOR||p.score==null?'':` · ${p.score}/10${p.role?' · '+esc(p.role):''}`}</span>
     ${p.subject?`<div>${esc(p.subject)}</div>`:''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</div>
    <div class="sub lbkeys">A / D 切换 · Esc 或点黑色背景关闭</div>
-   <div class="lbstrip">${LB.photos.map((q,k)=>`<img data-n="${k}" class="${k===LB.i?'on':''}" src="${pthumb(q)}">`).join('')}</div>`;
+   <div class="lbstrip">${(()=>{const a=Math.max(0,Math.min(LB.i-10,n-21)),b=Math.min(n,a+21);  /* a window around the current photo – a project can have hundreds */
+      return LB.photos.slice(a,b).map((q,j)=>`<img data-n="${a+j}" class="${a+j===LB.i?'on':''}" src="${pthumb(q)}">`).join('');})()}</div>`;
 }
 function stepLB(d){if(!LB)return;LB.i=(LB.i+d+LB.photos.length)%LB.photos.length;drawLB();}
 function closeLB(){const el=$('#lb');if(el)el.style.display='none';LB=null;}
@@ -5334,6 +5392,40 @@ window.addEventListener('keydown',e=>{if(e.key!=='Escape')return;
   else if(shown('#pk')){const k=$('#pk');(k._close||(()=>{k.style.display='none';}))();}
   else return;
   e.preventDefault();e.stopImmediatePropagation();},true);
+/* ------------------------------------------------ 📷 全部照片: browse every photo of the project */
+let PH=null,PHF='all',PHQ='';
+const PHFILTERS=[['all','全部'],['picked','Pick 过'],['plain','未标记'],['done','已修完'],['inset','在待修图 / 成图里'],['posted','已发布'],['rejected','Rejected']];
+function phMatch(p,f){return f==='all'?!p.rejected:f==='picked'?p.picked:f==='plain'?!p.picked&&!p.rejected:f==='done'?p.state==='done'
+  :f==='inset'?!!p.set:f==='posted'?p.posted:f==='rejected'?p.rejected:true;}
+async function loadPhotos(){
+  if(!PRJ)return;const name=PRJ.name;
+  if(PH&&PH.name===name)drawPhotos(true);else{PH=null;const g=$('#phgrid');if(g)g.innerHTML='<div class="sub">Loading photos…</div>';}
+  let d;try{d=await api('/api/project-photos?name='+encodeURIComponent(name));}catch(e){toast(e.message);return;}
+  if(!PRJ||PRJ.name!==name)return;
+  PH={name,photos:d.photos};drawPhotos(true);
+}
+function phList(){const q=PHQ.trim();return PH.photos.filter(p=>phMatch(p,PHF)&&(!q||(p.stem+' '+p.shoot+' '+(p.subject||'')+' '+(p.tags||[]).join(' ')).includes(q)));}
+function drawPhotos(withBar){
+  const bar=$('#phbar'),box=$('#phgrid');if(!bar||!box||!PH)return;
+  if(withBar||!bar.firstChild){
+    bar.innerHTML=`<span class="seg" id="phf">${PHFILTERS.map(([k,l])=>`<button data-f="${k}" class="${PHF===k?'on':''}" ${k==='all'?'title="All photos except Rejected"':''}>${l} <span class="n">${PH.photos.filter(p=>phMatch(p,k)).length}</span></button>`).join('')}</span>
+      <input id="phq" placeholder="搜索：文件名、拍摄、富士山、剪影…" value="${esc(PHQ)}">`;
+    bar.querySelector('#phf').onclick=e=>{const b=e.target.closest('[data-f]');if(!b||b.dataset.f===PHF)return;PHF=b.dataset.f;
+      bar.querySelectorAll('#phf [data-f]').forEach(x=>x.classList.toggle('on',x.dataset.f===PHF));drawPhotos(false);phTop();};
+    bar.querySelector('#phq').oninput=e=>{PHQ=e.target.value;drawPhotos(false);};}
+  const list=phList(),groups=[];let last=null;
+  list.forEach((p,i)=>{if(!last||last.shoot!==p.shoot){last={shoot:p.shoot,items:[]};groups.push(last);}last.items.push([p,i]);});
+  const tags=p=>[p.rejected?'<span class="rj">✕ Rejected</span>':p.picked?'<span class="pk">Pick</span>':'',
+    p.state==='done'?'<span class="dn">已修完</span>':p.state==='editing'?'<span class="ed">修图中</span>':'',
+    p.set==='ready'?'<span>成图</span>':p.set==='queued'?'<span>待修图</span>':'',p.posted?'<span>📮 已发</span>':''].join('');
+  box.innerHTML=groups.map(g=>`<div class="phhd">${esc(g.shoot)} <span class="sub">${g.items.length}</span></div>
+    <div class="phgrid">${g.items.map(([p,i])=>`<div class="phit" data-i="${i}" title="${esc(p.stem)}${p.subject?' · '+esc(p.subject):''}"><img loading="lazy" src="${pthumb(p)}"><div class="phtags">${tags(p)}</div></div>`).join('')}</div>`).join('')
+    ||'<div class="sub" style="padding:10px 0">No photos match.</div>';
+  box.onclick=e=>{const it=e.target.closest('.phit');if(it)lightbox(list,+it.dataset.i,null);};
+  box.oncontextmenu=e=>{const it=e.target.closest('.phit');if(it)photoMenu(e,list[+it.dataset.i],null);};
+}
+function phTop(){const d=app.querySelector('.dash'),tb=$('#ptabs');if(!d||!tb||!tb.previousElementSibling)return;
+  const top=tb.previousElementSibling.getBoundingClientRect().bottom-d.getBoundingClientRect().top+d.scrollTop;if(d.scrollTop>top)d.scrollTop=top;}
 function pickPost(P,pid){
   if(!P.posted.length){postPhotos(P.name,[pid],()=>openProject(P.name));return;}
   const list=P.posted.slice(0,15).map((x,i)=>`${i+1}. ${x.title||x.url||'(untitled)'} (${new Date(x.time*1000).toLocaleDateString()})`).join('\n');
@@ -5356,7 +5448,7 @@ function sug(s,kind){
     :`${(()=>{const st=Object.values(s.edit_state||{}),n=st.filter(x=>x==='done').length;return st.length?`<button class="toready${n===st.length?' primary':''}" title="${n}/${st.length} edited">🖼 进入成图 · ${n}/${st.length}</button>`:'';})()}${capBtns}<button class="post">Mark as posted</button>${s.source==='author'?'':'<button class="unqueue" title="Shuffle sets go back to 🎲; AI sets go back to 🧠 AI 推荐">Move out</button>'}<button class="trash" title="Move to the bin – you can restore it later">🗑</button>`;
   const edit=kind==='trash'?'':AUTHOR?'<button class="addp primary" title="Pick the other photos yourself">➕ 挑照片</button><button class="aifill" title="Tell AI what you want to say; it suggests photos that fit (a few cents)">🧠 帮我找几张</button>':`<button class="fill" title="Keep your photos and fill the set back up with matching ones (free). Again = new picks.">🔁 补全</button><button class="addp" title="Pick photos to add (free)">➕ 加照片</button><button class="aifill" title="Tell AI your idea; it looks at your photos and fills the set (a few cents)">🧠 AI 补全</button>`;
   return `<div class="sug${kind==='roll'?' roll':''}" data-id="${s.id}" data-kind="${kind}">
-   <div class="simgs">${s.photos.map((p,i)=>`<figure draggable="${kind==='trash'?'false':'true'}" data-pid="${esc(p.id)}"><div class="fw"><img draggable="false" loading="lazy" data-sh="${esc(p.shoot)}" data-st="${esc(p.stem)}" data-id="${esc(p.id)}" src="${pthumb(p,'preview')}" title="Click: view this set large · Right-click: more"><button class="rm" data-rm="${esc(p.id)}" title="Remove from this set">✕</button>${mixed&&(p.o==='h'||p.o==='v')?`<span class="ori">${p.o==='h'?'横':'竖'}</span>`:''}${s.edit_state&&s.edit_state[p.id]?`<span class="est ${STATE_LBL[s.edit_state[p.id]][1]}">${STATE_LBL[s.edit_state[p.id]][0]}</span>`:''}${p.auto?`<button class="pin" data-pin="${esc(p.id)}" title="Added by 补全 – click to keep it when you 补全 again">补 · 📌 keep</button>`:''}</div><figcaption><b>${i+1}</b> ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${p.picked?' · <span style="color:var(--pick)">picked</span>':''}${AUTHOR?'':` · ${p.score}/10${p.role?' · '+esc(p.role):''}`}</span>${p.subject&&kind==='roll'?`<div>${esc(p.subject)}</div>`:''}${kind==='roll'?tagline(p):''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</figcaption></figure>`).join('')}</div>
+   <div class="simgs">${s.photos.map((p,i)=>`<figure draggable="${kind==='trash'?'false':'true'}" data-pid="${esc(p.id)}"><div class="fw"><img draggable="false" loading="lazy" data-sh="${esc(p.shoot)}" data-st="${esc(p.stem)}" data-id="${esc(p.id)}" src="${pthumb(p,'preview')}" title="Click: view this set large · Right-click: more"><button class="rm" data-rm="${esc(p.id)}" title="Remove from this set">✕</button>${mixed&&(p.o==='h'||p.o==='v')?`<span class="ori">${p.o==='h'?'横':'竖'}</span>`:''}${s.edit_state&&s.edit_state[p.id]?`<span class="est ${STATE_LBL[s.edit_state[p.id]][1]}">${STATE_LBL[s.edit_state[p.id]][0]}</span>`:''}${p.auto?`<button class="pin" data-pin="${esc(p.id)}" title="Added by 补全 – click to keep it when you 补全 again">补 · 📌 keep</button>`:''}</div><figcaption><b>${i+1}</b> ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${p.picked?' · <span style="color:var(--pick)">picked</span>':''}${AUTHOR||p.score==null?'':` · ${p.score}/10${p.role?' · '+esc(p.role):''}`}</span>${p.subject&&kind==='roll'?`<div>${esc(p.subject)}</div>`:''}${kind==='roll'?tagline(p):''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</figcaption></figure>`).join('')}</div>
    <div class="stxt">${s.intent?`<div class="intent">「${esc(s.intent)}」</div>`:`<div class="theme">${kind==='roll'?(s.mode==='contrast'?'🎲 对比 · ':'🎲 ')+'':''}${esc(s.theme||'')}</div>`}${s.removed?`<div class="sub" style="color:var(--edit)">${s.removed} photo${s.removed>1?'s':''} already posted – removed from this set</div>`:''}${mixed&&kind!=='trash'?`<div class="owarn">⚠ 横竖混在一起（横 ${nh} · 竖 ${nv}）– 一组最好统一方向：✕ 剔除少数方向的，再 🔁 补全（只会补同方向的）</div>`:''}${s.why?`<div class="sub">${esc(s.why)}</div>`:''}
     ${has?`<div class="cap">${esc(cap)}</div>`:''}
     <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">${btns}</div>
