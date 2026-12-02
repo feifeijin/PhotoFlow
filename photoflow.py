@@ -1402,6 +1402,29 @@ def _tiff_orient(b, base):
     return o, w, h
 
 
+def _tiff_taken(b, base):
+    """EXIF DateTimeOriginal as seconds (local clock of the camera), or None."""
+    e = "<" if b[base:base + 2] == b"II" else ">"
+    u16 = lambda o: struct.unpack(e + "H", b[base + o:base + o + 2])[0]
+    u32 = lambda o: struct.unpack(e + "I", b[base + o:base + o + 4])[0]
+
+    def ent(ifd):
+        for k in range(u16(ifd)):
+            p = ifd + 2 + k * 12
+            yield u16(p), u16(p + 2), u32(p + 4), p + 8
+    ex = next((u32(vp) for tag, t, c, vp in ent(u32(4)) if tag == 0x8769), None)
+    if not ex:
+        return None
+    for tag, t, c, vp in ent(ex):
+        if tag == 0x9003 and t == 2 and c >= 19:
+            raw = b[base + u32(vp):base + u32(vp) + 19].decode("ascii", "ignore")
+            try:
+                return time.mktime(time.strptime(raw, "%Y:%m:%d %H:%M:%S"))
+            except (ValueError, OverflowError):
+                return None
+    return None
+
+
 def _orient_code(o, w, h):
     if not (w and h):
         w, h = 3, 2  # camera sensors are 3:2 landscape unless the file says otherwise
@@ -1438,6 +1461,10 @@ def _exif_basic(path):
                 r["o"] = _orient_code(*_tiff_orient(b, base))
             except Exception:
                 pass
+            try:
+                r["t"] = _tiff_taken(b, base)
+            except Exception:
+                pass
     except Exception:
         pass
     _EXB[ck] = r
@@ -1452,6 +1479,16 @@ def photo_orient(shoot, files):
             if o:
                 return o
     return ""
+
+
+def photo_taken(shoot, files):
+    d = os.path.join(IMPORT, shoot)
+    for f in sorted(files, key=lambda x: os.path.splitext(x)[1].lower() not in RAW_EXT):
+        if os.path.splitext(f)[1].lower() in (".jpg", ".jpeg", ".arw", ".dng", ".nef", ".cr2", ".tif", ".tiff"):
+            t = _exif_basic(os.path.join(d, f)).get("t")
+            if t:
+                return t
+    return None
 
 
 _LI = {}
@@ -1495,7 +1532,8 @@ def set_orient(photos):
 
 
 def pool_ok(proj, p):
-    return p["picked"] or proj.get("pool") != "picked"
+    """In the 🎲 / AI pool: picked (if only picked are wanted) and the photo that stands for its ⧉ stack."""
+    return (p["picked"] or proj.get("pool") != "picked") and p.get("rep", True)
 
 
 
@@ -1545,7 +1583,9 @@ def project_photos(proj):
             info["photos"] += 1
             out.append({"id": pid, "shoot": shoot, "stem": stem, "date": date_of(shoot),
                         "picked": stem in picks or k in work, "rejected": stem in rejects and k not in work,
-                        "posted": pid in posted, "gps": g, "why": why, "o": photo_orient(shoot, files)})
+                        "posted": pid in posted, "gps": g, "why": why, "o": photo_orient(shoot, files),
+                        "t": photo_taken(shoot, files)})
+    apply_stacks(proj, out)
     return out, shoots
 
 
@@ -3873,6 +3913,237 @@ def set_text(name, set_id, body):
 
 
 
+
+# ---------------------------------------------------------------- ⧉ similar photos stacked (only a record – files are never touched)
+# Photos of the same shoot taken a few seconds apart that look alike (a tiny "difference hash" of the thumbnail)
+# form a stack. One photo stands for the stack (your pick, else the best AI score, else the first); 🎲 and AI only
+# use that one. You can choose the cover, merge photos into a stack, or take them out.
+FP_FILE = os.path.join(CACHE, "fingerprints.json")
+FP = {"hash": None, "running": False, "done": 0, "total": 0}
+FP_LOCK = threading.Lock()
+STACK_SECONDS = 15   # taken within this many seconds of the previous photo …
+STACK_BITS = 12      # … and fingerprints differ in at most this many of 64 bits
+
+
+def _fp_hashes():
+    with FP_LOCK:
+        if FP["hash"] is None:
+            try:
+                with open(FP_FILE, encoding="utf-8") as f:
+                    FP["hash"] = json.load(f)
+            except (OSError, ValueError):
+                FP["hash"] = {}
+        return FP["hash"]
+
+
+def _dhash_bmp(b):
+    """64-bit difference hash from a 9×8 (or 8×9, when sips turned the photo upright) 24/32-bit BMP."""
+    off = struct.unpack("<I", b[10:14])[0]
+    w, h = struct.unpack("<ii", b[18:26])
+    bpp = struct.unpack("<H", b[28:30])[0]
+    if (w, abs(h)) not in ((9, 8), (8, 9)) or bpp not in (24, 32):
+        return None
+    step, rows = bpp // 8, abs(h)
+    row = (w * step + 3) & ~3
+    grid = []
+    for y in range(rows):
+        r = y if h < 0 else rows - 1 - y
+        line = []
+        for x in range(w):
+            i = off + r * row + x * step
+            line.append(0.299 * b[i + 2] + 0.587 * b[i + 1] + 0.114 * b[i])
+        grid.append(line)
+    bits = 0
+    if w == 9:   # left/right differences
+        for y in range(8):
+            for x in range(8):
+                bits = (bits << 1) | (grid[y][x] > grid[y][x + 1])
+    else:        # top/bottom differences
+        for x in range(8):
+            for y in range(8):
+                bits = (bits << 1) | (grid[y][x] > grid[y + 1][x])
+    return "%016x" % bits
+
+
+def ensure_fingerprints(photos):
+    """Compute missing fingerprints in the background (first time ~1 min for a big project)."""
+    hashes = _fp_hashes()
+    todo = [p for p in photos if p["id"] not in hashes]
+    with FP_LOCK:
+        if FP["running"] or not todo or not HAVE_SIPS:
+            return
+        FP.update(running=True, done=0, total=len(todo))
+
+    def run():
+        tmp = os.path.join(CACHE, "fp_tmp")
+        try:
+            for i in range(0, len(todo), 40):
+                chunk = todo[i:i + 40]
+                shutil.rmtree(tmp, ignore_errors=True)
+                os.makedirs(tmp, exist_ok=True)
+                src = {}
+                for p in chunk:
+                    try:
+                        path, data = image_for(p["shoot"], p["stem"], "thumb")
+                    except Exception:
+                        path, data = None, None
+                    if not path and data:  # no sips thumb – use the bytes we got
+                        path = os.path.join(tmp, "in_%d.jpg" % len(src))
+                        atomic_write(path, data)
+                    if path:
+                        src[p["id"]] = path
+                out = os.path.join(tmp, "out")
+                os.makedirs(out, exist_ok=True)
+                # sips names each output after its input file → give every input a unique name first
+                ins = []
+                for k, (pid, path) in enumerate(src.items()):
+                    link = os.path.join(tmp, "f%03d%s" % (k, os.path.splitext(path)[1] or ".jpg"))
+                    try:
+                        os.link(path, link)  # a hard link keeps this name (sips names output after a symlink's target)
+                    except OSError:
+                        shutil.copyfile(path, link)
+                    ins.append((pid, link))
+                if ins:
+                    subprocess.run(["sips", "-s", "format", "bmp", "-z", "8", "9"] + [x for _, x in ins] + ["--out", out],
+                                   capture_output=True, timeout=300)
+                new = {}
+                for pid, link in ins:
+                    bmp = os.path.join(out, os.path.splitext(os.path.basename(link))[0] + ".bmp")
+                    try:
+                        with open(bmp, "rb") as f:
+                            hsh = _dhash_bmp(f.read())
+                    except (OSError, struct.error, IndexError):
+                        hsh = None
+                    new[pid] = hsh or ""
+                with FP_LOCK:
+                    FP["hash"].update(new)
+                    FP["done"] = min(FP["total"], i + len(chunk))
+                    atomic_write(FP_FILE, json.dumps(FP["hash"]).encode("utf-8"))
+        except Exception as e:
+            print("fingerprints:", e)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            FP["running"] = False
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _hamming(a, b):
+    return bin(int(a, 16) ^ int(b, 16)).count("1")
+
+
+def apply_stacks(proj, photos):
+    """Adds stack / rep / n to each photo. Rejected photos are never stacked."""
+    hashes = _fp_hashes()
+    split = set(proj.get("stack_split", []))
+    covers = proj.get("stack_cover", [])
+    parent = {p["id"]: p["id"] for p in photos}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+    by_shoot = {}
+    for p in photos:
+        if not p["rejected"]:
+            by_shoot.setdefault(p["shoot"], []).append(p)
+    for items in by_shoot.values():
+        items.sort(key=lambda p: (p.get("t") or 0, _num(p["stem"]) or 0, p["stem"]))
+        for a, b in zip(items, items[1:]):
+            if a["id"] in split or b["id"] in split:
+                continue
+            ta, tb = a.get("t"), b.get("t")
+            close = abs(tb - ta) <= STACK_SECONDS if ta and tb else \
+                (_num(a["stem"]) is not None and _num(b["stem"]) is not None and abs(_num(a["stem"]) - _num(b["stem"])) <= 2)
+            if not close:
+                continue
+            ha, hb = hashes.get(a["id"]), hashes.get(b["id"])
+            if ha and hb:
+                if _hamming(ha, hb) <= STACK_BITS:
+                    union(a["id"], b["id"])
+            elif ta and tb and abs(tb - ta) <= 1.5:  # no fingerprint yet: only a true burst
+                union(a["id"], b["id"])
+    for ids in proj.get("stack_merge", []):
+        ids = [i for i in ids if i in parent]
+        for a, b in zip(ids, ids[1:]):
+            union(a, b)
+    groups = {}
+    for p in photos:
+        groups.setdefault(find(p["id"]), []).append(p)
+    scores = proj.get("scores", {})
+    order = {pid: i for i, pid in enumerate(covers)}
+    for key, mem in groups.items():
+        if len(mem) == 1:
+            mem[0].update(stack="", rep=True, n=1)
+            continue
+        chosen = [m for m in mem if m["id"] in order]
+        if chosen:
+            rep = max(chosen, key=lambda m: order[m["id"]])
+        else:
+            rep = max(mem, key=lambda m: (m["picked"], (scores.get(m["id"]) or {}).get("score", -1), -mem.index(m)))
+        for m in mem:
+            m.update(stack=key, rep=m is rep, n=len(mem))
+    return photos
+
+
+def stack_edit(name, op, ids):
+    ids = [str(i) for i in (ids or [])]
+    if not ids:
+        raise ValueError("No photos")
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+    photos, _ = project_photos(proj)
+    members = {}
+    for p in photos:
+        members.setdefault(p["stack"] or p["id"], []).append(p["id"])
+    stack_of = {p["id"]: (p["stack"] or p["id"]) for p in photos}
+    with PROJ_LOCK:
+        pr = load_projects()
+        proj = pr[pname]
+        split = proj.setdefault("stack_split", [])
+        merge = proj.setdefault("stack_merge", [])
+        cover = proj.setdefault("stack_cover", [])
+        if op == "cover":  # this photo stands for its stack
+            pid = ids[0]
+            mem = set(members.get(stack_of.get(pid, pid), [pid]))
+            proj["stack_cover"] = [x for x in cover if x not in mem] + [pid]
+        elif op == "merge":  # these photos (and the stacks they are in) become one stack
+            allm = []
+            for i in ids:
+                for m in members.get(stack_of.get(i, i), [i]):
+                    if m not in allm:
+                        allm.append(m)
+            if len(allm) < 2:
+                raise ValueError("Choose at least two photos")
+            proj["stack_split"] = [x for x in split if x not in allm]
+            proj["stack_merge"] = [g for g in merge if not set(g) & set(allm)] + [allm]
+        elif op in ("remove", "split"):  # take photos out (split = the whole stack falls apart)
+            out, keep = set(ids), []
+            for i in ids:
+                mem = members.get(stack_of.get(i, i), [i])
+                if op == "split":
+                    out |= set(mem)
+                else:  # the rest of the stack stays together even when a photo in the middle of a burst leaves
+                    rest = [m for m in mem if m not in ids]
+                    if len(rest) >= 2:
+                        keep.append(rest)
+            proj["stack_split"] = sorted(set(split) | out)
+            gone = out | {m for g in keep for m in g}
+            proj["stack_merge"] = [g for g in ([[x for x in g if x not in gone] for g in merge]) if len(g) >= 2] + keep
+            proj["stack_cover"] = [x for x in cover if x not in out]
+        else:
+            raise ValueError("unknown op")
+        save_projects(pr)
+    return project_photo_list(name)
+
+
 # ---------------------------------------------------------------- 📷 全部照片: every photo of the project
 def project_photo_list(name):
     with PROJ_LOCK:
@@ -3895,9 +4166,11 @@ def project_photo_list(name):
                     "picked": ph["picked"], "rejected": ph["rejected"], "posted": ph["posted"], "o": ph["o"],
                     "score": sc.get("score"), "subject": sc.get("subject", ""), "role": sc.get("role", ""),
                     "edit": sc.get("note", ""), "tags": sorted(derived_tags(sc)) if sc else [],
-                    "set": where.get(ph["id"], ""), "state": photo_edit_state(ph["stem"], idx)[0]})
+                    "set": where.get(ph["id"], ""), "state": photo_edit_state(ph["stem"], idx)[0],
+                    "stack": ph.get("stack", ""), "rep": ph.get("rep", True), "n": ph.get("n", 1)})
     out.sort(key=lambda x: (-int(x["date"] or 0), x["shoot"], x["stem"]))
-    return {"photos": out}
+    ensure_fingerprints([ph for ph in photos if not ph["rejected"]])
+    return {"photos": out, "fp": {"running": FP["running"], "done": FP["done"], "total": FP["total"]}}
 
 # ---------------------------------------------------------------- server
 class Handler(BaseHTTPRequestHandler):
@@ -4146,6 +4419,8 @@ class Handler(BaseHTTPRequestHandler):
             elif u == "/api/roll":
                 self.json(local_roll(body.get("name", ""), max(1, min(60, int(body.get("n", 10)))),
                                      "top" if body.get("where") == "top" else "bottom"))
+            elif u == "/api/stack":
+                self.json(stack_edit(body.get("name", ""), body.get("op", ""), body.get("ids")))
             elif u == "/api/author-new":
                 self.json(author_new(body.get("name", ""), body.get("photo", ""), body.get("intent", "")))
             elif u == "/api/set-text":
@@ -4445,6 +4720,17 @@ span.st-raw,span.st-editing,span.st-done{padding:0 5px;border-radius:3px;font-si
 .phtags .rj{background:#ff6b6b;color:#000}
 .phtags .dn{background:#5ab0ff;color:#001}
 .phtags .ed{background:var(--edit);color:#000}
+.phit .stk{position:absolute;right:4px;top:4px;font-size:11px;font-weight:700;padding:1px 6px;border-radius:4px;background:rgba(0,0,0,.75);color:#fff}
+.phit.sel{outline:3px solid var(--pick);outline-offset:-3px}
+#phsel{position:fixed;left:50%;transform:translateX(-50%);bottom:18px;z-index:22;display:none;gap:10px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px;box-shadow:0 8px 30px rgba(0,0,0,.5)}
+#pk .stkbox{width:min(1200px,96vw);max-height:92vh}
+.stkgrid{overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px}
+.stkit{border:2px solid transparent;border-radius:8px;padding:4px}
+.stkit.rep{border-color:#ffd24d}
+.stkit img{width:100%;height:240px;object-fit:contain;background:#000;border-radius:4px;cursor:zoom-in;display:block}
+.stkbar{display:flex;gap:6px;align-items:center;margin:6px 0 2px;flex-wrap:wrap}
+.stkrep{color:#ffd24d}
+.stkbar button.on{background:var(--pick);color:#05210e;border-color:var(--pick)}
 </style></head><body><div id="app"></div><div class="toast" id="toast"></div>
 <script>
 const $=(s,e=document)=>e.querySelector(s);
@@ -4456,6 +4742,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const STATUS={cull:'To cull',picking:'Picked – copy',editing:'Editing',exporting:'Exporting',done:'Done'};
 let view='dash',dashFilter='active';
 function route(){
+  {const ps=$('#phsel');if(ps)ps.style.display='none';}
   const od=app.querySelector('.dash');  // leaving a page: remember where you were
   if(od&&view==='project'&&PRJ)saveScroll(PRJ.name,PTAB,od.scrollTop);else if(od&&view==='dash'){try{sessionStorage.setItem('pf_dashy',od.scrollTop);}catch(e){}}
   const h=decodeURIComponent(location.hash.slice(1));if(h.startsWith('/shoot/')){const j=JUMP;JUMP=null;openShoot(h.slice(7),j);}else if(h.startsWith('/project/'))openProject(h.slice(9));else openDash();}
@@ -4695,7 +4982,7 @@ function setTab(t){const prev=PTAB,d=app.querySelector('.dash'),y=d?d.scrollTop:
     const s=savedScroll(PRJ.name,t),tb=$('#ptabs'),top=tb&&tb.previousElementSibling?tb.previousElementSibling.getBoundingClientRect().bottom-d.getBoundingClientRect().top+y:0;
     d.scrollTop=s!=null?s:(y>top?top:y);}
   if(t==='settings')loadTemplatePanel();
-  if(t==='photos')loadPhotos();
+  if(t==='photos')loadPhotos();else{const ps=$('#phsel');if(ps)ps.style.display='none';}
   if(t==='roll')setTimeout(()=>{const el=$('#more'),root=app.querySelector('.dash');if(el&&root&&el.getBoundingClientRect().top<root.clientHeight+1600)loadMore();},0);}
 function batchHTML(b,i){
   const head=i===0?'':`<div class="bhd more">· · · ${new Date(b.t).toLocaleString([], {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}</div>`;
@@ -5390,39 +5677,93 @@ window.addEventListener('keydown',e=>{if(e.key!=='Escape')return;
   else if(shown('#crp')){const c=$('#crpcancel');if(c)c.click();}
   else if(shown('#ver')){const v=$('#ver');(v._close||(()=>{v.style.display='none';}))();}
   else if(shown('#pk')){const k=$('#pk');(k._close||(()=>{k.style.display='none';}))();}
+  else if(typeof PHSEL!=='undefined'&&PHSEL.size){PHSEL.clear();drawPhotos(false);}
   else return;
   e.preventDefault();e.stopImmediatePropagation();},true);
-/* ------------------------------------------------ 📷 全部照片: browse every photo of the project */
-let PH=null,PHF='all',PHQ='';
+/* ------------------------------------------------ 📷 全部照片: browse every photo of the project (⧉ similar photos stacked) */
+let PH=null,PHF='all',PHQ='',PHT=null,PHSEL=new Set();
+let PHSTACK=(()=>{try{return localStorage.getItem('pf_phstack')!=='0';}catch(e){return true;}})();
 const PHFILTERS=[['all','全部'],['picked','Pick 过'],['plain','未标记'],['done','已修完'],['inset','在待修图 / 成图里'],['posted','已发布'],['rejected','Rejected']];
 function phMatch(p,f){return f==='all'?!p.rejected:f==='picked'?p.picked:f==='plain'?!p.picked&&!p.rejected:f==='done'?p.state==='done'
   :f==='inset'?!!p.set:f==='posted'?p.posted:f==='rejected'?p.rejected:true;}
+async function phFetch(){const name=PRJ.name;const d=await api('/api/project-photos?name='+encodeURIComponent(name));
+  if(!PRJ||PRJ.name!==name)return null;PH={name,photos:d.photos,fp:d.fp||{}};return PH;}
 async function loadPhotos(){
   if(!PRJ)return;const name=PRJ.name;
-  if(PH&&PH.name===name)drawPhotos(true);else{PH=null;const g=$('#phgrid');if(g)g.innerHTML='<div class="sub">Loading photos…</div>';}
-  let d;try{d=await api('/api/project-photos?name='+encodeURIComponent(name));}catch(e){toast(e.message);return;}
-  if(!PRJ||PRJ.name!==name)return;
-  PH={name,photos:d.photos};drawPhotos(true);
+  if(PH&&PH.name===name)drawPhotos(true);else{PH=null;PHSEL.clear();const g=$('#phgrid');if(g)g.innerHTML='<div class="sub">Loading photos…</div>';}
+  try{if(!await phFetch())return;}catch(e){toast(e.message);return;}
+  drawPhotos(true);
+  clearTimeout(PHT);if(PH.fp.running)PHT=setTimeout(()=>{if(view==='project'&&PTAB==='photos')loadPhotos();},3000);  // fingerprints still being made
 }
 function phList(){const q=PHQ.trim();return PH.photos.filter(p=>phMatch(p,PHF)&&(!q||(p.stem+' '+p.shoot+' '+(p.subject||'')+' '+(p.tags||[]).join(' ')).includes(q)));}
+function phTiles(list){  // one tile per photo – or per ⧉ stack (its cover photo) when stacking is on
+  if(!PHSTACK)return list.map(p=>({p,n:1}));
+  const seen=new Map(),out=[];
+  list.forEach(p=>{if(!p.stack||p.n<2){out.push({p,n:1});return;}
+    const t=seen.get(p.stack);if(t){if(p.rep)t.p=p;t.k++;return;}
+    const nt={p,n:p.n,k:1,stack:p.stack};seen.set(p.stack,nt);out.push(nt);});
+  return out;
+}
 function drawPhotos(withBar){
   const bar=$('#phbar'),box=$('#phgrid');if(!bar||!box||!PH)return;
   if(withBar||!bar.firstChild){
+    const fp=PH.fp||{},nst=new Set(PH.photos.filter(p=>p.stack&&p.n>1).map(p=>p.stack)).size;
     bar.innerHTML=`<span class="seg" id="phf">${PHFILTERS.map(([k,l])=>`<button data-f="${k}" class="${PHF===k?'on':''}" ${k==='all'?'title="All photos except Rejected"':''}>${l} <span class="n">${PH.photos.filter(p=>phMatch(p,k)).length}</span></button>`).join('')}</span>
+      <label class="sub" title="Photos taken seconds apart that look alike are shown as one – click a stack to choose its cover"><input type="checkbox" id="phst" ${PHSTACK?'checked':''}> ⧉ 叠起相似照片${nst?` (${nst} 摞)`:''}</label>
+      ${fp.running?`<span class="sub">🔍 正在识别相似照片 ${fp.done}/${fp.total}…</span>`:''}
       <input id="phq" placeholder="搜索：文件名、拍摄、富士山、剪影…" value="${esc(PHQ)}">`;
     bar.querySelector('#phf').onclick=e=>{const b=e.target.closest('[data-f]');if(!b||b.dataset.f===PHF)return;PHF=b.dataset.f;
       bar.querySelectorAll('#phf [data-f]').forEach(x=>x.classList.toggle('on',x.dataset.f===PHF));drawPhotos(false);phTop();};
-    bar.querySelector('#phq').oninput=e=>{PHQ=e.target.value;drawPhotos(false);};}
-  const list=phList(),groups=[];let last=null;
-  list.forEach((p,i)=>{if(!last||last.shoot!==p.shoot){last={shoot:p.shoot,items:[]};groups.push(last);}last.items.push([p,i]);});
+    bar.querySelector('#phq').oninput=e=>{PHQ=e.target.value;drawPhotos(false);};
+    bar.querySelector('#phst').onchange=e=>{PHSTACK=e.target.checked;try{localStorage.setItem('pf_phstack',PHSTACK?'1':'0');}catch(er){}drawPhotos(false);};}
+  const tiles=phTiles(phList()),groups=[];let last=null;
+  tiles.forEach((t,i)=>{t.i=i;if(!last||last.shoot!==t.p.shoot){last={shoot:t.p.shoot,items:[]};groups.push(last);}last.items.push(t);});
   const tags=p=>[p.rejected?'<span class="rj">✕ Rejected</span>':p.picked?'<span class="pk">Pick</span>':'',
     p.state==='done'?'<span class="dn">已修完</span>':p.state==='editing'?'<span class="ed">修图中</span>':'',
     p.set==='ready'?'<span>成图</span>':p.set==='queued'?'<span>待修图</span>':'',p.posted?'<span>📮 已发</span>':''].join('');
+  const sel=t=>t.stack?PH.photos.some(x=>x.stack===t.stack&&PHSEL.has(x.id)):PHSEL.has(t.p.id);
   box.innerHTML=groups.map(g=>`<div class="phhd">${esc(g.shoot)} <span class="sub">${g.items.length}</span></div>
-    <div class="phgrid">${g.items.map(([p,i])=>`<div class="phit" data-i="${i}" title="${esc(p.stem)}${p.subject?' · '+esc(p.subject):''}"><img loading="lazy" src="${pthumb(p)}"><div class="phtags">${tags(p)}</div></div>`).join('')}</div>`).join('')
+    <div class="phgrid">${g.items.map(t=>`<div class="phit${sel(t)?' sel':''}" data-i="${t.i}" title="${esc(t.p.stem)}${t.p.subject?' · '+esc(t.p.subject):''}${t.n>1?` · ⧉ ${t.n} 张相似照片 – 点开选代表`:''}"><img loading="lazy" src="${pthumb(t.p)}">${t.n>1?`<span class="stk">⧉ ${t.n}</span>`:''}<div class="phtags">${tags(t.p)}</div></div>`).join('')}</div>`).join('')
     ||'<div class="sub" style="padding:10px 0">No photos match.</div>';
-  box.onclick=e=>{const it=e.target.closest('.phit');if(it)lightbox(list,+it.dataset.i,null);};
-  box.oncontextmenu=e=>{const it=e.target.closest('.phit');if(it)photoMenu(e,list[+it.dataset.i],null);};
+  const flat=tiles.map(t=>t.p);
+  box.onclick=e=>{const it=e.target.closest('.phit');if(!it)return;const t=tiles[+it.dataset.i];
+    if(e.metaKey||e.ctrlKey||e.shiftKey){  // ⌘ / Ctrl / Shift-click: choose photos to merge into one stack
+      const ids=t.stack?PH.photos.filter(x=>x.stack===t.stack).map(x=>x.id):[t.p.id],on=sel(t);ids.forEach(id=>on?PHSEL.delete(id):PHSEL.add(id));
+      it.classList.toggle('sel',!on);phSelBar();return;}
+    if(t.n>1)openStack(t.p.id);else lightbox(flat,+it.dataset.i,null);};
+  box.oncontextmenu=e=>{const it=e.target.closest('.phit');if(it)photoMenu(e,tiles[+it.dataset.i].p,null);};
+  phSelBar();
+}
+function phSelBar(){
+  let el=$('#phsel');if(!el){el=document.createElement('div');el.id='phsel';document.body.appendChild(el);}
+  const n=PHSEL.size;el.style.display=n&&view==='project'&&PTAB==='photos'?'flex':'none';if(!n)return;
+  el.innerHTML=`<span>已选 ${n} 张</span><button class="primary" id="phmerge" ${n<2?'disabled':''}>⧉ 合并成一摞</button><button id="phclr">取消</button><span class="sub">⌘-click 选照片 · Esc 取消</span>`;
+  el.querySelector('#phclr').onclick=()=>{PHSEL.clear();drawPhotos(false);};
+  el.querySelector('#phmerge').onclick=()=>api('/api/stack',{name:PRJ.name,op:'merge',ids:[...PHSEL]}).then(d=>{PH.photos=d.photos;PHSEL.clear();
+    drawPhotos(true);toast('⧉ 合并成一摞了 – 点开可以选代表');}).catch(e=>toast(e.message));
+}
+function openStack(anchor){
+  const el=pkEl();el.style.display='flex';
+  const act=(op,ids,msg)=>api('/api/stack',{name:PRJ.name,op,ids}).then(d=>{PH.photos=d.photos;draw();drawPhotos(true);if(msg)toast(msg);}).catch(e=>toast(e.message));
+  const draw=()=>{
+    const a=PH.photos.find(p=>p.id===anchor),mem=a&&a.stack?PH.photos.filter(p=>p.stack===a.stack):[];
+    if(mem.length<2){el.style.display='none';return;}
+    el.innerHTML=`<div class="pkbox stkbox"><div class="bar-row"><b>⧉ 相似照片 · ${mem.length} 张</b><span class="sub">${esc(mem[0].shoot)} · ★ 代表会显示在全部照片里；🎲 摇一摇和 AI 只用代表这一张</span><button id="skx" style="margin-left:auto">完成</button></div>
+      <div class="stkgrid">${mem.map((p,i)=>`<div class="stkit${p.rep?' rep':''}"><img data-i="${i}" loading="lazy" src="${pthumb(p,'preview')}" title="Click: view large">
+        <div class="stkbar">${p.rep?'<b class="stkrep">★ 代表</b>':`<button data-a="cover" data-i="${i}">★ 设为代表</button>`}
+          <button data-a="pick" data-i="${i}" class="${p.picked?'on':''}">${p.picked?'✓ Picked':'Pick'}</button>
+          <button data-a="remove" data-i="${i}" title="Take this photo out of the stack">移出</button></div>
+        <div class="sub">${esc(p.stem)}${p.score!=null&&!AUTHOR?' · '+p.score+'/10':''}${p.state==='done'?' · 已修完':''}${p.set?' · '+(p.set==='ready'?'成图':'待修图'):''}</div></div>`).join('')}</div>
+      <div class="bar-row"><button id="sksplit" title="Every photo stands alone again">拆开整摞</button><span class="sub">点照片看大图 · Esc 或点黑色背景关闭</span></div></div>`;
+    el.querySelector('#skx').onclick=()=>{el.style.display='none';};
+    el.querySelector('#sksplit').onclick=()=>act('split',[anchor],'拆开了');
+    el.querySelector('.stkgrid').onclick=e=>{const b=e.target.closest('[data-a]'),im=e.target.closest('img[data-i]');
+      if(im){lightbox(mem,+im.dataset.i,null);return;}if(!b)return;const p=mem[+b.dataset.i];
+      if(b.dataset.a==='cover'){anchor=p.id;act('cover',[p.id],'★ '+p.stem+' 现在是这一摞的代表');}
+      else if(b.dataset.a==='remove'){if(p.id===anchor)anchor=(mem.find(x=>x.id!==p.id)||{}).id;act('remove',[p.id],p.stem+' 移出了这一摞');}
+      else api('/api/mark',{shoot:p.shoot,stems:[p.stem],action:p.picked?'clear':'pick'}).then(()=>phFetch()).then(()=>{draw();drawPhotos(true);}).catch(er=>toast(er.message));};
+  };
+  draw();
 }
 function phTop(){const d=app.querySelector('.dash'),tb=$('#ptabs');if(!d||!tb||!tb.previousElementSibling)return;
   const top=tb.previousElementSibling.getBoundingClientRect().bottom-d.getBoundingClientRect().top+d.scrollTop;if(d.scrollTop>top)d.scrollTop=top;}
