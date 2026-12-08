@@ -1613,7 +1613,10 @@ def project_summary(name):
         "counts": {"photos": len(photos), "pool": len(pool), "picked": sum(p["picked"] for p in pool),
                    "scored": sum(1 for p in pool if p["id"] in scores),
                    "with_gps": sum(1 for p in photos if p["gps"]), "posted": len(proj["posted"]),
-                   "shuffle_picked": sum(1 for p in shufflable if p["picked"]), "shuffle_all": len(shufflable)},
+                   "shuffle_picked": sum(1 for p in shufflable if p["picked"]), "shuffle_all": len(shufflable),
+                   "roll_q_n": sum(1 for p in shufflable if pool_ok(proj, p) and kw_match(p, scores[p["id"]], kw_terms(proj.get("roll_q"))))
+                   if proj.get("roll_q") else 0},
+        "roll_q": proj.get("roll_q", ""), "roll_q_terms": kw_terms(proj.get("roll_q")),
         "pool": proj.get("pool", "all"), "mode": proj.get("mode", "factory"),
         "suggestions": with_orient(with_edit_state(live_suggestions(proj, skipped, posted_ids))),
         "trash": with_orient(sorted([dict(x, paid=is_paid(x)) for x in proj["suggestions"] if x.get("trashed")],
@@ -1736,6 +1739,8 @@ def project_update(name, body):
             proj["set_min"], proj["set_max"] = lo, max(lo, min(9, int(body.get("set_max") or proj.get("set_max") or 5)))
         if "brief" in body:
             proj["brief"] = str(body["brief"])[:2000]
+        if "roll_q" in body:
+            proj["roll_q"] = re.sub(r"\s+", " ", str(body["roll_q"] or "")).strip()[:60]
         if body.get("pool") in ("picked", "all"):
             proj["pool"] = body["pool"]
         if body.get("mode") in ("author", "factory"):
@@ -2427,6 +2432,35 @@ def queued_ids(proj):
             for x in s["photos"]}
 
 
+# ---- 🔎 shuffle by keyword: only photos whose AI description / tags (or shoot folder) mention it
+KW_RELATED = {  # a word also finds its close relatives
+    "阴天": ["阴天", "阴云", "阴沉", "阴霾", "多云", "乌云", "灰蒙", "灰调", "雾", "雨天", "下雨", "雨中"],
+    "晴天": ["晴天", "晴朗", "蓝天", "阳光", "明亮"],
+    "日落": ["日落", "夕阳", "落日", "黄昏", "傍晚", "晚霞", "暮色"],
+    "黄昏": ["黄昏", "傍晚", "日落", "夕阳", "暮色", "晚霞"],
+    "夜景": ["夜景", "夜晚", "夜色", "灯光", "霓虹"],
+    "剪影": ["剪影", "逆光"],
+    "富士山": ["富士山", "初冠雪"],
+    "人像": ["人像", "人物", "背影", "情侣", "女孩", "男孩", "孩子"],
+    "海浪": ["海浪", "浪花", "冲浪"],
+}
+
+
+def kw_terms(q):
+    out = []
+    for w in re.split(r"[\s,，、/]+", str(q or "").strip()):
+        if w:
+            for t in KW_RELATED.get(w, [w]):
+                if t not in out:
+                    out.append(t)
+    return out
+
+
+def kw_match(p, sc, terms):
+    text = "%s %s %s" % ((sc or {}).get("subject", ""), " ".join((sc or {}).get("tags") or []), p["shoot"])
+    return any(t in text for t in terms)
+
+
 def local_roll(name, n=3, where="top"):
     with PROJ_LOCK:
         pr = load_projects()
@@ -2435,6 +2469,12 @@ def local_roll(name, n=3, where="top"):
     scores = proj["scores"]
     elig = [p for p in photos if not p["rejected"] and not p["posted"] and p["id"] in scores
             and scores[p["id"]].get("score", 0) >= ROLL_MIN_SCORE and pool_ok(proj, p)]
+    q = proj.get("roll_q", "")
+    terms = kw_terms(q)
+    if terms:
+        elig = [p for p in elig if kw_match(p, scores[p["id"]], terms)]
+        if len(elig) < 2:
+            raise ValueError("只有 %d 张照片的描述提到「%s」– 换个关键词，或者清空关键词" % (len(elig), q))
     if len(elig) < 2:
         raise ValueError("Pick 过、并且已经分析过的照片不够 – 切到「全部」，或者先 🔍 Analyse more photos"
                          if proj.get("pool") == "picked" else
@@ -2497,7 +2537,7 @@ def local_roll(name, n=3, where="top"):
                 break
         else:
             continue
-        if len(members) < 2:
+        if not hero or len(members) < 2:  # nothing left to draw from
             break
         used.update(m["id"] for m in members)
         common = set.intersection(*[tags(m) for m in members])
@@ -2511,7 +2551,7 @@ def local_roll(name, n=3, where="top"):
             why = "对比组：" + ("同在「%s」，" % "、".join(sorted(common)) if common else "") + "不同的光线与时刻"
         why += "。主图：%s（%.0f 分）" % (scores[hero["id"]].get("subject", hero["stem"]), scores[hero["id"]].get("score", 0))
         sets.append({
-            "id": "r%d%d" % (int(time.time() * 1000), i), "time": time.time(), "local": True, "mode": mode,
+            "id": "r%d%d" % (int(time.time() * 1000), i), "time": time.time(), "local": True, "mode": mode, "q": q,
             "theme": " · ".join(theme_tags), "why": why, "title": "", "caption": "", "tags": [],
             "photos": [{"id": m["id"], "shoot": m["shoot"], "stem": m["stem"], "picked": m["picked"],
                         "score": scores[m["id"]].get("score", 0), "edit": scores[m["id"]].get("note", ""),
@@ -2677,6 +2717,8 @@ def _candidates(proj, s, limit=None, orient=True):
         fit = sum(0.4 if g in GENERIC_TAGS else 1 for g in t & union) + \
             sum(0.6 if g in GENERIC_TAGS else 1.5 for g in t & common)
         if words and any(w in sc.get("subject", "") + " ".join(t) + p["shoot"] for w in words):
+            fit += 3
+        if s.get("q") and kw_match(p, sc, kw_terms(s["q"])):
             fit += 3
         if author and any(p["shoot"] == x["shoot"] for x in anchors):
             fit += 1  # same shoot as the photo the post starts from
@@ -4798,6 +4840,8 @@ span.st-raw,span.st-editing,span.st-done{padding:0 5px;border-radius:3px;font-si
 .stkbar{display:flex;gap:6px;align-items:center;margin:6px 0 2px;flex-wrap:wrap}
 .stkrep{color:#ffd24d}
 .stkbar button.on{background:var(--pick);color:#05210e;border-color:var(--pick)}
+.kwbox{display:inline-flex;gap:6px;align-items:center}
+#rollq{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:5px 8px;width:220px}
 </style></head><body><div id="app"></div><div class="toast" id="toast"></div>
 <script>
 const $=(s,e=document)=>e.querySelector(s);
@@ -4941,7 +4985,8 @@ async function openProject(name){
    </div>
    <div class="pane" data-p="roll">
    <div class="bar-row"><span class="seg" id="poolsel"><button data-pool="picked" class="${P.pool==='picked'?'on':''}">只摇 Pick 过的 <span class="n">${c.shuffle_picked}</span></button><button data-pool="all" class="${P.pool!=='picked'?'on':''}">全部 <span class="n">${c.shuffle_all}</span></button></span>
-    <span class="sub">${P.pool==='picked'?'only photos you picked while culling – also used by 🧠 AI':'picked + unmarked photos (rejected ones never)'}</span>
+    <span class="kwbox"><input id="rollq" value="${esc(P.roll_q||'')}" placeholder="🔎 关键词：阴天、剪影、富士山…" title="Only photos whose AI description or tags mention it (related words count too). Enter to shuffle."
+      >${P.roll_q?`<span class="sub" title="${esc((P.roll_q_terms||[]).join(' · '))}">${c.roll_q_n} 张符合</span><button id="rollqx" title="清空关键词">✕</button>`:''}</span>
     <button id="clearroll" class="sub" style="margin-left:auto" title="Remove all shuffled sets from this page">🧹 清空摇过的</button></div>
    <div id="hint"></div>
    <div id="rollbox" class="sugs"></div>
@@ -5020,6 +5065,13 @@ async function openProject(name){
   let st=0;dash.addEventListener('scroll',()=>{clearTimeout(st);const t=PTAB,y=dash.scrollTop;st=setTimeout(()=>saveScroll(P.name,t,y),150);},{passive:true});
   if(keep&&keep.t===PTAB)dash.scrollTop=keep.y;
   else if(!JUMPSET){const y=savedScroll(P.name,PTAB);if(y!=null)dash.scrollTop=y;}
+  const setKw=v=>{v=v.trim();if(v===(P.roll_q||''))return;
+    api('/api/project',{name:P.name,roll_q:v}).then(()=>{
+      const clear=feedCount()&&confirm(`${v?`之后只摇描述里提到「${v}」的照片。`:'清空了关键词，之后摇全部照片。'}\n要不要清空现在页面上摇过的组，马上按新的范围重新摇？\n（✅ 待修图发布 不受影响）`);
+      return clear?api('/api/project',{name:P.name,clear_roll:1}).then(()=>{try{localStorage.removeItem('pf_scroll_'+P.name+'_roll');localStorage.removeItem('pf_rollscroll_'+P.name);}catch(e){}}):null;})
+    .then(()=>openProject(P.name)).catch(e=>toast(e.message));};
+  {const kq=$('#rollq');if(kq){kq.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();setKw(kq.value);}};kq.onchange=()=>setKw(kq.value);}
+   const kx=$('#rollqx');if(kx)kx.onclick=()=>setKw('');}
   app.querySelectorAll('#poolsel [data-pool]').forEach(b=>b.onclick=()=>{const v=b.dataset.pool;if(v===(P.pool||'all'))return;
     api('/api/project',{name:P.name,pool:v}).then(()=>{
       const clear=feedCount()&&confirm(`${v==='picked'?'之后只摇 Pick 过的照片。':'之后摇全部照片（Pick + 未标记）。'}\n要不要清空现在页面上摇过的组，马上按新的范围重新摇？\n（✅ 待修图发布 不受影响）`);
@@ -5072,16 +5124,17 @@ function watchMore(){
   MORE_OBS.observe(el);
 }
 async function loadMore(){
-  if(MORE_BUSY||PTAB!=='roll'||!PRJ)return;MORE_BUSY=true;
-  try{const r=await api('/api/roll',{name:PRJ.name,n:ROLLN,where:'bottom'});
-    const b={n:r.batch,t:Date.now(),via:'bottom',sets:r.sets};FEED.batches.push(b);PRJ.roll=FEED.batches.flatMap(x=>x.sets);
+  if(MORE_BUSY||PTAB!=='roll'||!PRJ)return;MORE_BUSY=true;let got=0;
+  try{const r=await api('/api/roll',{name:PRJ.name,n:ROLLN,where:'bottom'});got=r.sets.length;
+    if(got){const b={n:r.batch,t:Date.now(),via:'bottom',sets:r.sets};FEED.batches.push(b);PRJ.roll=FEED.batches.flatMap(x=>x.sets);
     const tmp=document.createElement('div');tmp.innerHTML=batchHTML(b,FEED.batches.length-1);const node=tmp.firstElementChild;
     $('#more').before(node);bindCards(node);
-    const n=app.querySelector('#ptabs [data-t="roll"] .n');if(n)n.textContent=feedCount();else renderTabCount();
+    const n=app.querySelector('#ptabs [data-t="roll"] .n');if(n)n.textContent=feedCount();else renderTabCount();}
   }catch(e){$('#more').textContent=e.message;MORE_BUSY=false;return;}
   MORE_BUSY=false;
   // still near the bottom (e.g. a tall screen)? keep filling
   const el=$('#more'),root=app.querySelector('.dash');
+  if(!got){if(el)el.textContent=PRJ&&PRJ.roll_q?`「${PRJ.roll_q}」的照片已经摇完了 – 换个关键词，或者清空关键词`:'No more sets right now.';return;}
   if(el&&root&&el.getBoundingClientRect().top<root.clientHeight+1600)setTimeout(loadMore,50);
 }
 function renderTabCount(){const t=app.querySelector('#ptabs [data-t="roll"]');if(t)t.innerHTML=rollLabel()+(feedCount()?` <span class="n">${feedCount()}</span>`:'');}
@@ -5857,7 +5910,7 @@ function sug(s,kind){
   const edit=kind==='trash'?'':AUTHOR?'<button class="addp primary" title="Pick the other photos yourself">➕ 挑照片</button><button class="aifill" title="Tell AI what you want to say; it suggests photos that fit (a few cents)">🧠 帮我找几张</button>':`<button class="fill" title="Keep your photos and fill the set back up with matching ones (free). Again = new picks.">🔁 补全</button><button class="addp" title="Pick photos to add (free)">➕ 加照片</button><button class="aifill" title="Tell AI your idea; it looks at your photos and fills the set (a few cents)">🧠 AI 补全</button>`;
   return `<div class="sug${kind==='roll'?' roll':''}" data-id="${s.id}" data-kind="${kind}">
    <div class="simgs">${s.photos.map((p,i)=>`<figure draggable="${kind==='trash'?'false':'true'}" data-pid="${esc(p.id)}"><div class="fw"><img draggable="false" loading="lazy" data-sh="${esc(p.shoot)}" data-st="${esc(p.stem)}" data-id="${esc(p.id)}" src="${pthumb(p,'preview')}" title="Click: view this set large · Right-click: more"><button class="rm" data-rm="${esc(p.id)}" title="Remove from this set">✕</button>${mixed&&(p.o==='h'||p.o==='v')?`<span class="ori">${p.o==='h'?'横':'竖'}</span>`:''}${s.edit_state&&s.edit_state[p.id]?`<span class="est ${STATE_LBL[s.edit_state[p.id]][1]}">${STATE_LBL[s.edit_state[p.id]][0]}</span>`:''}${p.auto?`<button class="pin" data-pin="${esc(p.id)}" title="Added by 补全 – click to keep it when you 补全 again">补 · 📌 keep</button>`:''}</div><figcaption><b>${i+1}</b> ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${p.picked?' · <span style="color:var(--pick)">picked</span>':''}${AUTHOR||p.score==null?'':` · ${p.score}/10${p.role?' · '+esc(p.role):''}`}</span>${p.subject&&kind==='roll'?`<div>${esc(p.subject)}</div>`:''}${kind==='roll'?tagline(p):''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</figcaption></figure>`).join('')}</div>
-   <div class="stxt">${s.intent?`<div class="intent">「${esc(s.intent)}」</div>`:`<div class="theme">${kind==='roll'?(s.mode==='contrast'?'🎲 对比 · ':'🎲 ')+'':''}${esc(s.theme||'')}</div>`}${s.removed?`<div class="sub" style="color:var(--edit)">${s.removed} photo${s.removed>1?'s':''} already posted – removed from this set</div>`:''}${mixed&&kind!=='trash'?`<div class="owarn">⚠ 横竖混在一起（横 ${nh} · 竖 ${nv}）– 一组最好统一方向：✕ 剔除少数方向的，再 🔁 补全（只会补同方向的）</div>`:''}${s.why?`<div class="sub">${esc(s.why)}</div>`:''}
+   <div class="stxt">${s.intent?`<div class="intent">「${esc(s.intent)}」</div>`:`<div class="theme">${kind==='roll'?(s.mode==='contrast'?'🎲 对比 · ':'🎲 ')+'':''}${s.q?'🔎 '+esc(s.q)+' · ':''}${esc(s.theme||'')}</div>`}${s.removed?`<div class="sub" style="color:var(--edit)">${s.removed} photo${s.removed>1?'s':''} already posted – removed from this set</div>`:''}${mixed&&kind!=='trash'?`<div class="owarn">⚠ 横竖混在一起（横 ${nh} · 竖 ${nv}）– 一组最好统一方向：✕ 剔除少数方向的，再 🔁 补全（只会补同方向的）</div>`:''}${s.why?`<div class="sub">${esc(s.why)}</div>`:''}
     ${has?`<div class="cap">${esc(cap)}</div>`:''}
     <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">${btns}</div>
     <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">${edit}</div></div>

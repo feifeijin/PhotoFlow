@@ -39,7 +39,7 @@ PhotoFlow 负责把这个循环可视化、记录每张照片的修图和导出�
   - 系列项目（小红书）：`projects.json`，`DEFAULT_PROJECTS` 里是「湘南101」的默认配置（关键词 + GPS 范围匹配拍摄）
   - AI 功能：通过本机 `claude` CLI 调用（`claude_json()`），用拼好的 contact sheet 一次给 AI 看多张图。打分 `ai_suggest()`、组图补全 `ai_fill()`、文案 `ai_caption()`、模板编辑 `ai_template()`、封面/信息卡文字 `ai_card()`（进入成图时自动写一次空字段；日落时间 `sun_times()` 和拍摄时间在本地算，不让 AI 编）。模型可用 `PHOTOFLOW_*_MODEL` 环境变量切换
   - 平台版本与导出：`PLATFORMS`、`set_version()`、`render_version()`、`export_set()`（不需要裁切的 JPEG 用 `export_version()` 原样复制，不二次压缩）
-  - 照片方向（横/竖）：`photo_orient()` 读 EXIF 尺寸+旋转，`_compat()` 保证一组只用同一方向；🎲 范围（只 Pick / 全部）：`pool_ok()`
+  - 照片方向（横/竖）：`photo_orient()` 读 EXIF 尺寸+旋转，`_compat()` 保证一组只用同一方向；🎲 范围（只 Pick / 全部）：`pool_ok()`；🔎 按关键词摇（项目设置 `roll_q`，匹配 AI 描述/标签/拍摄文件夹，近义词见 `KW_RELATED`）
   - 修图状态自动刷新：页面每 4 秒和切回窗口时请求 `/api/edit-states`
   - 📷 全部照片（项目分页）：`project_photo_list()` → `/api/project-photos`，按拍摄分组，可筛选（Pick / 已修完 / 在待修图·成图 / 已发布 / Rejected）和搜索
   - ⧉ 相似照片叠成一摞：`apply_stacks()` / `_auto_stacks()`（同一拍摄、同方向、从这一摞第一张起 ≤5 分钟，并且和第一张或最近一张相像：32×32 灰度布局相关、轮廓相关、4×4 区域颜色接近；参数见 `STACK_*`），指纹在后台算并存 `~/Library/Caches/PhotoFlow/fingerprints.json`；每摞一张代表，🎲 / AI 只用代表（`pool_ok()`）；手动调整存在项目的 `stack_cover` / `stack_merge` / `stack_split`（`stack_edit()`），只是记录，不碰文件
