@@ -4818,6 +4818,18 @@ span.st-raw,span.st-editing,span.st-done{padding:0 5px;border-radius:3px;font-si
 .lbkeys{opacity:.55;margin:-2px 0 6px;font-size:11px}
 .phbar{margin:8px 0 4px;flex-wrap:wrap}
 #phq{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:5px 8px;width:240px;margin-left:auto}
+.phwrap{display:grid;grid-template-columns:210px minmax(0,1fr);gap:16px;align-items:start}
+.phdirs{position:sticky;top:52px;max-height:calc(100vh - 68px);overflow:auto;display:flex;flex-direction:column;gap:2px;margin-top:10px}
+.phdirs button{display:flex;align-items:center;gap:8px;width:100%;flex:none;min-height:40px;padding:3px 8px 3px 3px;background:none;border:1px solid transparent;border-radius:7px;text-align:left;color:var(--text);font-size:12px}
+.phdirs button:first-child{padding-left:8px}
+.phdirs button:hover{background:var(--panel)}
+.phdirs button.on{background:var(--panel2);border-color:var(--pick)}
+.phdirs button.none{opacity:.4}
+.phdirs img{width:34px;height:34px;object-fit:cover;border-radius:4px;flex:none}
+.phdn{flex:1;min-width:0;overflow:hidden;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.3}
+.phdirs .n{color:var(--dim);font-size:11px;flex:none}
+.phdk{padding:6px 8px;font-size:11px}
+@media (max-width:820px){.phwrap{grid-template-columns:minmax(0,1fr);gap:4px}.phdirs{position:static;flex-direction:row;max-height:none;padding-bottom:6px}.phdirs button{width:170px}.phdk{display:none}}
 .phhd{margin:16px 0 6px;font-weight:600}
 .phgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:6px}
 .phit{position:relative;cursor:pointer;border-radius:6px;overflow:hidden;background:#000;aspect-ratio:1}
@@ -4993,7 +5005,7 @@ async function openProject(name){
    </div>
    <div class="pane" data-p="photos">
    <div id="phbar" class="bar-row phbar"></div>
-   <div id="phgrid"></div>
+   <div class="phwrap"><nav id="phdirs" class="phdirs" aria-label="文件夹"></nav><div id="phgrid"></div></div>
    </div>
    <div class="pane" data-p="queued">
    <div class="sub">Sets you're happy with. Their photos are left out of 🎲 and AI regrouping until you post them or move the set out.</div>
@@ -5801,21 +5813,51 @@ window.addEventListener('keydown',e=>{if(e.key!=='Escape')return;
   else return;
   e.preventDefault();e.stopImmediatePropagation();},true);
 /* ------------------------------------------------ 📷 全部照片: browse every photo of the project (⧉ similar photos stacked) */
-let PH=null,PHF='all',PHQ='',PHT=null,PHSEL=new Set();
+let PH=null,PHF='all',PHQ='',PHD='',PHT=null,PHSEL=new Set();
 let PHSTACK=(()=>{try{return localStorage.getItem('pf_phstack')!=='0';}catch(e){return true;}})();
 const PHFILTERS=[['all','全部'],['picked','Pick 过'],['plain','未标记'],['done','已修完'],['inset','在待修图 / 成图里'],['posted','已发布'],['rejected','Rejected']];
 function phMatch(p,f){return f==='all'?!p.rejected:f==='picked'?p.picked:f==='plain'?!p.picked&&!p.rejected:f==='done'?p.state==='done'
   :f==='inset'?!!p.set:f==='posted'?p.posted:f==='rejected'?p.rejected:true;}
 async function phFetch(){const name=PRJ.name;const d=await api('/api/project-photos?name='+encodeURIComponent(name));
-  if(!PRJ||PRJ.name!==name)return null;PH={name,photos:d.photos,fp:d.fp||{}};return PH;}
+  if(!PRJ||PRJ.name!==name)return null;PH={name,photos:d.photos,fp:d.fp||{}};
+  if(PHD&&!PH.photos.some(p=>p.shoot===PHD))PHD='';  // folder renamed or no longer in the project
+  return PH;}
 async function loadPhotos(){
   if(!PRJ)return;const name=PRJ.name;
-  if(PH&&PH.name===name)drawPhotos(true);else{PH=null;PHSEL.clear();const g=$('#phgrid');if(g)g.innerHTML='<div class="sub">Loading photos…</div>';}
+  if(PH&&PH.name===name)drawPhotos(true);else{PH=null;PHSEL.clear();try{PHD=localStorage.getItem('pf_phdir_'+name)||'';}catch(e){PHD='';}const g=$('#phgrid');if(g)g.innerHTML='<div class="sub">Loading photos…</div>';}
   try{if(!await phFetch())return;}catch(e){toast(e.message);return;}
   drawPhotos(true);
   clearTimeout(PHT);if(PH.fp.running)PHT=setTimeout(()=>{if(view==='project'&&PTAB==='photos')loadPhotos();},3000);  // fingerprints still being made
 }
-function phList(){const q=PHQ.trim();return PH.photos.filter(p=>phMatch(p,PHF)&&(!q||(p.stem+' '+p.shoot+' '+(p.subject||'')+' '+(p.tags||[]).join(' ')).includes(q)));}
+function phFound(){const q=PHQ.trim();return PH.photos.filter(p=>phMatch(p,PHF)&&(!q||(p.stem+' '+p.shoot+' '+(p.subject||'')+' '+(p.tags||[]).join(' ')).includes(q)));}
+function phList(){return phFound().filter(p=>!PHD||p.shoot===PHD);}
+/* folder column: click a folder (or W / S) to see only its photos; counts follow the filter and the search */
+function phFolders(){return [...new Set(PH.photos.map(p=>p.shoot))];}  // photos come newest folder first
+function drawFolders(){
+  const el=$('#phdirs');if(!el)return;const dirs=phFolders(),key=PH.name+'|'+dirs.join('|'),cnt={};let all=0;
+  phFound().forEach(p=>{cnt[p.shoot]=(cnt[p.shoot]||0)+1;all++;});
+  if(el.dataset.key!==key){  // built once, then only counts and the selection change (no flicker, keeps its scroll)
+    el.dataset.key=key;
+    const cover=d=>{const m=PH.photos.filter(p=>p.shoot===d&&!p.rejected);return m.find(p=>p.picked&&p.rep)||m.find(p=>p.rep)||m[0];};
+    el.innerHTML=`<button data-d=""><span class="phdn">全部文件夹</span><span class="n"></span></button>`+dirs.map(d=>{const c=cover(d);
+      return `<button data-d="${esc(d)}" title="${esc(d)}">${c?`<img loading="lazy" src="${pthumb(c)}">`:''}<span class="phdn">${esc(d)}</span><span class="n"></span></button>`;}).join('')
+      +'<div class="sub phdk">W / S 上一个 / 下一个文件夹</div>';
+    el.onclick=e=>{const b=e.target.closest('[data-d]');if(b)setFolder(b.dataset.d);};}
+  el.querySelectorAll('[data-d]').forEach(b=>{const n=b.dataset.d?cnt[b.dataset.d]||0:all;
+    b.querySelector('.n').textContent=n;b.classList.toggle('on',b.dataset.d===PHD);b.classList.toggle('none',!n);});
+}
+function setFolder(d){
+  if(d===PHD)return;PHD=d;try{localStorage.setItem('pf_phdir_'+PH.name,d);}catch(e){}
+  drawPhotos(true);phTop();
+  const b=$('#phdirs .on');if(b)b.scrollIntoView({block:'nearest',inline:'nearest'});
+}
+document.addEventListener('keydown',e=>{
+  if(view!=='project'||PTAB!=='photos'||!PH||e.metaKey||e.ctrlKey||e.altKey)return;
+  const k=e.key.toLowerCase();if(k!=='w'&&k!=='s')return;
+  if(/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement||{}).tagName)||['#lb','#pk','#ver','#crp','#pm'].some(shown))return;
+  const all=['',...phFolders()],i=all.indexOf(PHD)+(k==='s'?1:-1);
+  e.preventDefault();if(i>=0&&i<all.length)setFolder(all[i]);
+});
 function phTiles(list){  // one tile per photo – or per ⧉ stack (its cover photo) when stacking is on
   if(!PHSTACK)return list.map(p=>({p,n:1}));
   const seen=new Map(),out=[];
@@ -5826,9 +5868,10 @@ function phTiles(list){  // one tile per photo – or per ⧉ stack (its cover p
 }
 function drawPhotos(withBar){
   const bar=$('#phbar'),box=$('#phgrid');if(!bar||!box||!PH)return;
+  drawFolders();
   if(withBar||!bar.firstChild){
-    const fp=PH.fp||{},nst=new Set(PH.photos.filter(p=>p.stack&&p.n>1).map(p=>p.stack)).size;
-    bar.innerHTML=`<span class="seg" id="phf">${PHFILTERS.map(([k,l])=>`<button data-f="${k}" class="${PHF===k?'on':''}" ${k==='all'?'title="All photos except Rejected"':''}>${l} <span class="n">${PH.photos.filter(p=>phMatch(p,k)).length}</span></button>`).join('')}</span>
+    const here=PH.photos.filter(p=>!PHD||p.shoot===PHD),fp=PH.fp||{},nst=new Set(here.filter(p=>p.stack&&p.n>1).map(p=>p.stack)).size;
+    bar.innerHTML=`<span class="seg" id="phf">${PHFILTERS.map(([k,l])=>`<button data-f="${k}" class="${PHF===k?'on':''}" ${k==='all'?'title="All photos except Rejected"':''}>${l} <span class="n">${here.filter(p=>phMatch(p,k)).length}</span></button>`).join('')}</span>
       <label class="sub" title="Photos taken seconds apart that look alike are shown as one – click a stack to choose its cover"><input type="checkbox" id="phst" ${PHSTACK?'checked':''}> ⧉ 叠起相似照片${nst?` (${nst} 摞)`:''}</label>
       ${fp.running?`<span class="sub">🔍 正在识别相似照片 ${fp.done}/${fp.total}…</span>`:''}
       <input id="phq" placeholder="搜索：文件名、拍摄、富士山、剪影…" value="${esc(PHQ)}">`;
