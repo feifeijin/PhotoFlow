@@ -1028,8 +1028,8 @@ def reveal(shoot, which):
 
 
 # ---------------------------------------------------------------- card import
-# Watches /Volumes; when a camera card is mounted, copies new photos/videos into
-# 01_Import/YYYYMMDD Name/. Already-imported files are tracked in
+# Watches /Volumes; when a memory card with Sony photos/videos on it is mounted, copies the new ones into
+# 01_Import/YYYYMMDD Name/. Other cameras (Insta360, GoPro…) are ignored – they have their own workflow. Already-imported files are tracked in
 # 01_Import/.import_log.tsv (name + size), so re-inserting a card copies nothing twice.
 # Nothing on the card is ever deleted.
 VOLUMES = os.environ.get("PHOTOFLOW_VOLUMES", "/Volumes")
@@ -1037,7 +1037,7 @@ LEDGER = os.path.join(IMPORT, ".import_log.tsv")
 IMPORT_LOG = os.path.expanduser("~/Library/Logs/photo-import.log")
 CARD_EXT = {".arw", ".jpg", ".jpeg", ".hif", ".heif", ".heic", ".dng", ".raf", ".cr3", ".nef",
             ".mp4", ".mov", ".mts"}
-CARD_ROOTS = ["DCIM", "PRIVATE/M4ROOT/CLIP", "PRIVATE/AVCHD/BDMV/STREAM"]
+SONY_DCIM = re.compile(r"^\d{3}MSDCF$", re.I)  # Sony's photo folders: 100MSDCF, 101MSDCF…
 CARD_LOCK = threading.Lock()
 CARD = {"running": False, "source": None, "total": 0, "done": 0, "message": "", "time": None, "errors": []}
 
@@ -1060,8 +1060,39 @@ def osa(script, *args):
         return None
 
 
+def _media_in(d, exts=CARD_EXT):
+    try:
+        return sorted(n for n in os.listdir(d) if not n.startswith(".") and os.path.splitext(n)[1].lower() in exts)
+    except OSError:
+        return []
+
+
+def sony_roots(v):
+    """Folders on a volume that really hold Sony photos / videos. Empty Sony folders don't count: a card that was
+    once used in a Sony camera keeps them after it moves to an Insta360 or GoPro."""
+    roots = []
+    for n in subdirs(os.path.join(v, "DCIM")):
+        d = os.path.join(v, "DCIM", n)
+        files = _media_in(d)
+        if not files:
+            continue
+        sony = bool(SONY_DCIM.match(n)) or any(f.lower().endswith(".arw") for f in files)
+        if not sony:  # date-form or custom folder names: ask the first JPEG which camera made it
+            jpg = next((f for f in files if f.lower().endswith((".jpg", ".jpeg"))), None)
+            sony = bool(jpg) and "SONY" in str(exif_info(os.path.join(d, jpg)).get("make") or "").upper()
+        if sony:
+            roots.append(d)
+    clip = os.path.join(v, "PRIVATE", "M4ROOT", "CLIP")             # XAVC video (only Sony uses M4ROOT)
+    if _media_in(clip):
+        roots.append(clip)
+    stream = os.path.join(v, "PRIVATE", "AVCHD", "BDMV", "STREAM")  # AVCHD is used by other brands too
+    if _media_in(stream) and (roots or os.path.isdir(os.path.join(v, "AVF_INFO"))):
+        roots.append(stream)
+    return roots
+
+
 def is_card(v):
-    return any(os.path.isdir(os.path.join(v, r)) for r in CARD_ROOTS)
+    return bool(sony_roots(v))
 
 
 def find_cards():
@@ -1095,7 +1126,8 @@ def load_ledger():
 
 
 def card_new_files(src, seen):
-    roots = [os.path.join(src, r) for r in CARD_ROOTS] if is_card(src) else [src]
+    # a mounted volume: only its Sony folders; any other path is a folder chosen on purpose
+    roots = sony_roots(src) if os.path.dirname(os.path.abspath(src)) == os.path.abspath(VOLUMES) else [src]
     by_date = {}
     for r in roots:
         for dp, dns, fns in os.walk(r):
@@ -1140,7 +1172,7 @@ def import_cards(sources=None, interactive=True):
     try:
         sources = sources or find_cards()
         if not sources:
-            CARD.update(message="No camera card found", time=time.time())
+            CARD.update(message="No Sony camera card found", time=time.time())
             return True
         seen = load_ledger()
         by_date = {}
@@ -4919,7 +4951,7 @@ async function cardStatus(){
   const was=el.dataset.run==='1';el.dataset.run=c.running?'1':'';
   let h='';
   if(c.running)h=`Importing from ${esc(c.source)}… ${c.done}/${c.total}`;
-  else{h=c.cards.length?`Card: ${c.cards.map(esc).join(', ')} <button id="cardgo">Import from card</button>`:'No camera card inserted';
+  else{h=c.cards.length?`Sony card: ${c.cards.map(esc).join(', ')} <button id="cardgo">Import from card</button>`:'No Sony camera card inserted';
     if(c.message&&c.time&&Date.now()/1000-c.time<3600)h+=` <span>· ${esc(c.message)}</span>`;}
   el.innerHTML=h;
   const b=$('#cardgo');if(b)b.onclick=()=>api('/api/card-import',{}).then(()=>setTimeout(cardStatus,500)).catch(e=>toast(e.message));

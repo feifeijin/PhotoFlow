@@ -34,7 +34,7 @@ PhotoFlow 负责把这个循环可视化、记录每张照片的修图和导出�
   - RAW 预览与缓存：`raw_preview()`、`image_for()`；缓存在 `~/Library/Caches/PhotoFlow`
   - 视频：自己解析 MP4 box 读取元数据（`_parse_mp4()`、`video_meta()`）
   - 修图/导出历史：`record_history()` → `history.jsonl`，`snapshot.json` 用于比对文件变化
-  - 相机卡自动导入：`watch_cards()` 监视 `/Volumes`，`import_cards()` 写入 `01_Import`
+  - 相机卡自动导入：`watch_cards()` 监视 `/Volumes`，`import_cards()` 写入 `01_Import`。**只认索尼**：`sony_roots()` 要求卡上真的有索尼照片/视频（`xxxMSDCF`、ARW、EXIF Make、M4ROOT/CLIP），空的索尼文件夹不算；Insta360、GoPro 等一律忽略（它们走另外的流程）
   - 用外部软件打开：`detect_apps()`、`open_photo()`（Pixelmator Pro、Lightroom、Final Cut 等）
   - 系列项目（小红书）：`projects.json`，`DEFAULT_PROJECTS` 里是「湘南101」的默认配置（关键词 + GPS 范围匹配拍摄）
   - AI 功能：通过本机 `claude` CLI 调用（`claude_json()`），用拼好的 contact sheet 一次给 AI 看多张图。打分 `ai_suggest()`、组图补全 `ai_fill()`、文案 `ai_caption()`、模板编辑 `ai_template()`、封面/信息卡文字 `ai_card()`（进入成图时自动写一次空字段；日落时间 `sun_times()` 和拍摄时间在本地算，不让 AI 编）。模型可用 `PHOTOFLOW_*_MODEL` 环境变量切换
