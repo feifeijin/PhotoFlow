@@ -4579,8 +4579,12 @@ def _rt_job(name, set_id, mode, step, work):
 
 
 def rt_brief(s):
-    ph = s["rt"].get("ph", {})
-    return {"n": sum(p["id"] in ph for p in s["photos"]), "ok": sum(bool((ph.get(p["id"]) or {}).get("out")) for p in s["photos"])}
+    """What the cards show: per photo "ok" (accepted) or "v" (has auto versions), counts, number of directions."""
+    rt = s["rt"]
+    ph = rt.get("ph", {})
+    mine = {p["id"]: ("ok" if (ph.get(p["id"]) or {}).get("out") else "v") for p in s["photos"] if p["id"] in ph}
+    return {"n": len(mine), "ok": sum(v == "ok" for v in mine.values()), "dirs": len(rt.get("dirs") or []),
+            "t": rt.get("t", 0), "ph": mine}
 
 
 def ai_retouch(name, set_id, more=False):
@@ -5335,6 +5339,13 @@ select{font:inherit;color:var(--text);background:var(--panel2);border:1px solid 
 .fw .rm{position:absolute;right:6px;top:6px;padding:1px 7px;background:rgba(0,0,0,.6);border-color:transparent;opacity:.55;transition:opacity .15s}
 .fw:hover .rm{opacity:1}
 .fw .pin{position:absolute;left:6px;top:6px;padding:1px 7px;font-size:11px;background:rgba(255,179,64,.9);color:#000;border-color:transparent}
+.fw .rtb{position:absolute;left:6px;top:6px;font-size:11px;font-weight:700;padding:1px 6px;border-radius:4px;background:rgba(197,140,255,.92);color:#000}
+.fw .rtb.ok{background:#c58cff}
+.fw .rtb+.pin{top:30px}
+.rttag{display:inline-block;font-size:12px;font-weight:600;padding:2px 9px;border-radius:99px;border:1px solid #c58cff;color:#e3c8ff;margin-bottom:6px}
+.rttag.done{background:rgba(197,140,255,.16)}
+.qfbar{margin-top:10px}
+.qfbar .qfnone{align-self:center}
 #pk{position:fixed;inset:0;z-index:25;background:rgba(0,0,0,.7);display:none;align-items:center;justify-content:center}
 #pk .pkbox{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;width:min(1100px,94vw);max-height:86vh;display:flex;flex-direction:column;gap:10px}
 #pk input{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:5px 8px;width:220px}
@@ -5473,8 +5484,15 @@ span.st-raw,span.st-editing,span.st-done{padding:0 5px;border-radius:3px;font-si
 .rtview{position:relative;flex:1;min-height:0;display:flex;align-items:center;justify-content:center;background:#0c0c0c;border-radius:8px;overflow:hidden}
 .rtview>img{max-width:100%;max-height:100%;object-fit:contain;display:block;-webkit-user-drag:none;user-select:none}
 #rtbig{cursor:pointer}
+.rtview.cmp{gap:6px;padding:0 6px}
+.rtview.cmp>figure{margin:0;position:relative;flex:1 1 0;min-width:0;height:100%;display:flex;align-items:center;justify-content:center}
+.rtview.cmp>figure>img{max-width:100%;max-height:100%;object-fit:contain;display:block;user-select:none;-webkit-user-drag:none}
+.rtview.cmp #rtbig{cursor:default}
+.rtvbtns{position:absolute;right:10px;bottom:10px;display:flex;gap:6px;z-index:2}
+.rtvbtns button{background:rgba(0,0,0,.66);border-color:rgba(255,255,255,.28);font-size:12px;padding:3px 10px}
+.rtvbtns button.on{background:#c58cff;color:#000;border-color:#c58cff}
 .rtlab{position:absolute;left:10px;top:10px;font-size:12px;font-weight:600;padding:2px 9px;border-radius:5px;background:rgba(0,0,0,.7);color:#fff}
-.rtwait{position:absolute;inset:0;display:flex;flex-direction:column;gap:10px;align-items:center;justify-content:center;background:rgba(0,0,0,.62);text-align:center;padding:20px}
+.rtwait{position:absolute;inset:0;z-index:3;display:flex;flex-direction:column;gap:10px;align-items:center;justify-content:center;background:rgba(0,0,0,.62);text-align:center;padding:20px}
 .rtstrip{display:flex;gap:6px;overflow-x:auto;flex:none;justify-content:center}
 .rtstrip button{position:relative;padding:0;border:2px solid transparent;border-radius:6px;background:#000;height:78px;flex:none;overflow:hidden}
 .rtstrip button.on{border-color:var(--text)}
@@ -5648,6 +5666,7 @@ async function openProject(name){
    </div>
    <div class="pane" data-p="queued">
    <div class="sub">Sets you're happy with. Their photos are left out of 🎲 and AI regrouping until you post them or move the set out.</div>
+   <div id="qfbar" class="bar-row qfbar"></div>
    <div id="sugs" class="sugs">${P.suggestions.filter(x=>x.status==='queued').map(s=>sug(s,'queued')).join('')||'<div class="sub" style="padding:8px 0">Nothing here yet – 🎲 and press ✅ on a set you like.</div>'}</div>
    </div>
    <div class="pane" data-p="ready">
@@ -5704,7 +5723,7 @@ async function openProject(name){
   $('#epreset').onclick=()=>{if(confirm('Replace the editing rules with the Pixelmator Pro (English) default?'))
     api('/api/project',{name:P.name,edit_prompt:'__default__'}).then(()=>{toast('Editing rules reset');openProject(P.name);}).catch(e=>toast(e.message));};
   $('#br').onclick=()=>{const k=prompt('What is this project about? (the AI reads this)',P.brief);if(k!=null)upd({brief:k});};
-  bindCards($('#sugs'));if($('#aisugs'))bindCards($('#aisugs'));bindCards($('#trashbox'));bindCards($('#readybox'));
+  bindCards($('#sugs'));if($('#aisugs'))bindCards($('#aisugs'));bindCards($('#trashbox'));bindCards($('#readybox'));watchQF();
   $('#ptabs').onclick=e=>{const b=e.target.closest('[data-t]');if(b)setTab(b.dataset.t);};
   if(AUTHOR&&PTAB==='ai')PTAB='queued';
   setTab(PTAB);
@@ -5822,6 +5841,32 @@ window.addEventListener('keydown',e=>{if(!LB||$('#lb').style.display!=='flex')re
   if(e.metaKey||e.ctrlKey||e.altKey||shown('#pm'))return;
   const k=e.key.length===1?e.key.toLowerCase():e.key;if(k==='ArrowLeft'||k==='a')stepLB(-1);else if(k==='ArrowRight'||k==='d'||k===' ')stepLB(1);else return;
   e.preventDefault();e.stopImmediatePropagation();},true);
+/* ✅ 待修图发布 filter: find the sets 🪄 自动修图 has worked on. Cards stay in the page, the filter only hides them. */
+const rtState=s=>!(s.rt&&s.rt.n)?'none':s.rt.ok<s.rt.n?'wait':'done';
+const QFS=[['all','全部'],['rt','🪄 自动修过'],['wait','还没采用完'],['none','没自动修']];
+let QF=localStorage.getItem('pf_qf')||'all';
+const qfOk=(st,k)=>k==='all'||(k==='rt'?st!=='none':st===k);
+function applyQF(){
+  const box=$('#sugs'),bar=$('#qfbar');if(!box||!bar)return;
+  const cards=[...box.children].filter(c=>c.classList.contains('sug'));
+  if(!cards.length){bar.innerHTML='';return;}
+  if(!QFS.some(([k])=>k===QF))QF='all';
+  const n=k=>cards.filter(c=>qfOk(c.dataset.rt,k)).length,shown=n(QF);
+  bar.innerHTML=`<span class="seg">${QFS.map(([k,l])=>`<button data-f="${k}" class="${QF===k?'on':''}">${l} <span class="n">${n(k)}</span></button>`).join('')}</span>${shown?'':`<span class="sub qfnone">${QF==='none'?'每一组都自动修过了':'还没有自动修过的组 – 在卡片上点 🪄 自动修图'}</span>`}`;
+  cards.forEach(c=>c.style.display=qfOk(c.dataset.rt,QF)?'':'none');
+  bar.querySelectorAll('button[data-f]').forEach(b=>b.onclick=()=>{QF=b.dataset.f;localStorage.setItem('pf_qf',QF);applyQF();});
+}
+let QFOBS=null;
+function watchQF(){const box=$('#sugs');if(QFOBS)QFOBS.disconnect();QFOBS=null;if(!box)return;
+  QFOBS=new MutationObserver(applyQF);QFOBS.observe(box,{childList:true});applyQF();}
+/* after something changes in the 🪄 panel, the card behind it shows the same */
+function rtSync(){
+  if(!RT||!RT.d||!PRJ)return;const s=PRJ.suggestions.find(x=>x.id===RT.id);if(!s)return;
+  const ph={};RT.d.rows.forEach(r=>{if(r.dir)ph[r.id]=r.out?'ok':'v';});
+  const ids=Object.keys(ph),b={n:ids.length,ok:ids.filter(i=>ph[i]==='ok').length,dirs:RT.d.dirs.length,t:(s.rt&&s.rt.t)||0,ph};
+  if(JSON.stringify(s.rt||null)===JSON.stringify(b.n?b:(s.rt||null)))return;
+  replaceSet(Object.assign({},s,{rt:b.n?b:null}));
+}
 function replaceSet(set){
   FEED.batches.forEach(b=>b.sets=b.sets.map(x=>x.id===set.id?set:x));
   if(PRJ){PRJ.suggestions=PRJ.suggestions.map(x=>x.id===set.id?Object.assign({},x,set):x);PRJ.roll=FEED.batches.flatMap(b=>b.sets);}
@@ -6576,7 +6621,7 @@ function openStack(anchor){
 function phTop(){const d=app.querySelector('.dash'),tb=$('#ptabs');if(!d||!tb||!tb.previousElementSibling)return;
   const top=tb.previousElementSibling.getBoundingClientRect().bottom-d.getBoundingClientRect().top+d.scrollTop;if(d.scrollTop>top)d.scrollTop=top;}
 /* ------------------------------------------------ 🪄 自动修图: preview, compare, talk, accept */
-let RT=null;  // {id, d: payload, i: photo index, whole: chat for the whole set, raw: showing the original}
+let RT=null;  // {id, d: payload, i: photo index, whole: chat for the whole set, raw: original while E / mouse is held, pin: original by click, cmp: side by side}
 function rtEl(){let el=$('#rt');if(!el){el=document.createElement('div');el.id='rt';document.body.appendChild(el);
     bindBackdrop(el,t=>t===el,closeRT);}return el;}
 function closeRT(){const el=$('#rt'),t=el&&el.querySelector('#rtmsg');
@@ -6586,7 +6631,7 @@ const rtBusy=()=>AIJOB&&(AIJOB.mode==='retouch'||AIJOB.mode==='rtchat')&&RT&&AIJ
 function startRetouch(id,more){
   return api('/api/ai-retouch',{name:PRJ.name,set:id,more:!!more}).then(a=>{watchJob(a);aiPoll();if(RT&&RT.id===id)drawRT();}).catch(e=>toast(e.message,5000));}
 async function openRetouch(id,start){
-  const el=rtEl();RT={id,d:null,i:0,whole:false,raw:false};el.style.display='flex';el.innerHTML='<div class="rtbox"><div class="sub">Loading…</div></div>';
+  const el=rtEl();RT={id,d:null,i:0,whole:false,raw:false,pin:false,cmp:localStorage.getItem('pf_rtcmp')==='1'};el.style.display='flex';el.innerHTML='<div class="rtbox"><div class="sub">Loading…</div></div>';
   await loadRT();
   if(RT&&RT.id===id&&start&&!RT.d.dirs.length)startRetouch(id);
 }
@@ -6596,22 +6641,25 @@ async function loadRT(){
   if(!RT||RT.id!==id)return;
   const first=!RT.d;RT.d=d;RT.i=Math.min(RT.i,Math.max(0,d.rows.length-1));
   if(first){const j=d.rows.findIndex(r=>r.dir&&!r.out);if(j>=0)RT.i=j;}
-  drawRT();
+  drawRT();rtSync();
 }
-function rtOp(op,ids,extra){return api('/api/retouch',Object.assign({name:PRJ.name,set:RT.id,op,ids},extra||{})).then(d=>{if(RT){RT.d=d;drawRT();}return d;}).catch(e=>toast(e.message,6000));}
+function rtOp(op,ids,extra){return api('/api/retouch',Object.assign({name:PRJ.name,set:RT.id,op,ids},extra||{})).then(d=>{if(RT){RT.d=d;drawRT();rtSync();}return d;}).catch(e=>toast(e.message,6000));}
 function drawRT(){
   const el=$('#rt');if(!el||!RT||!RT.d)return;const d=RT.d,busy=rtBusy(),keep=el.querySelector('#rtmsg'),text=keep?keep.value:'',foc=keep&&document.activeElement===keep;
-  const rows=d.rows,p=rows[RT.i],dir=d.dirs.find(x=>x.id===p.dir),ver=p.dir&&p.v[p.dir],miss=rows.filter(r=>!r.dir&&r.state!=='done').length,nOut=rows.filter(r=>r.out&&r.out.same).length,nEd=rows.filter(r=>r.dir).length;
+  const rows=d.rows,p=rows[RT.i],dir=d.dirs.find(x=>x.id===p.dir),ver=p.dir&&p.v[p.dir],cmp=RT.cmp,raw=RT.raw||RT.pin,miss=rows.filter(r=>!r.dir&&r.state!=='done').length,nOut=rows.filter(r=>r.out&&r.out.same).length,nEd=rows.filter(r=>r.dir).length;
   const wait=s=>`<div class="rtwait"><div class="spin"></div><div id="rtstep">${esc(s||'🪄 …')}</div><div class="sub">可以先关掉去做别的，修好了会通知你。</div></div>`;
   el.innerHTML=`<div class="rtbox">
    <div class="bar-row"><b>🪄 自动修图</b><span class="sub">${esc(d.title)}</span><span class="sub" style="margin-left:auto">${nEd?`已采用 ${nOut} / ${nEd}`:''}</span><button id="rtx">关闭</button></div>
    <div class="rtmain">
     <div class="rtleft">
-     <div class="rtview">${ver?`<img id="rtbig" src="${RT.raw?pthumb(p,'preview'):rtUrl(p,p.dir)}" title="按住 E 或按住鼠标：看原片 · 右键：更多">`
+     <div class="rtview${cmp?' cmp':''}">${ver&&cmp?`<figure><img id="rtbig" src="${rtUrl(p,p.dir)}" title="右键：更多"><span class="rtlab">修过${dir?' · '+esc(dir.name):''}</span></figure><figure><img src="${pthumb(p,'preview')}"><span class="rtlab">原片</span></figure>`
+        :ver?`<img id="rtbig" src="${raw?pthumb(p,'preview'):rtUrl(p,p.dir)}" title="按住 E 或按住鼠标：看原片 · 右键：更多">`
         :p.state==='done'?`<img src="${pthumb(p,'preview')}"><span class="rtlab">这张你已经自己修完了，没有动它</span>`:`<img src="${pthumb(p,'preview')}"><span class="rtlab">还没有自动修</span>`}
-       ${ver&&RT.raw?'<span class="rtlab">原片</span>':''}${busy&&(busy.mode==='retouch'||ver)?wait(busy.step):''}</div>
+       ${ver&&!cmp&&raw?'<span class="rtlab raw">原片</span>':''}
+       ${ver?`<div class="rtvbtns">${cmp?'':`<button id="rtorig" class="${RT.pin?'on':''}" title="点一下换成原片，再点换回来（也可以按住 E 或按住图片）">${RT.pin?'◐ 看修过的':'◐ 原片'}</button>`}<button id="rtcmp" class="${cmp?'on':''}" title="左边修过的，右边原片 · Q">⇆ 并排对比</button></div>`:''}
+       ${busy&&(busy.mode==='retouch'||ver)?wait(busy.step):''}</div>
      <div class="rtstrip">${rows.map((r,k)=>`<button data-k="${k}" class="${k===RT.i?'on':''}" title="${esc(r.stem)}"><img src="${r.dir?rtUrl(r,r.dir):pthumb(r)}">${r.out&&r.out.same?'<span class="ok">✓</span>':r.state==='done'&&!r.dir?'<span class="ok">已修完</span>':''}</button>`).join('')}</div>
-     <div class="sub rtkeys">A / D 换照片 · W / S 换方向 · 按住 E 看原片 · Esc 关闭</div>
+     <div class="sub rtkeys">A / D 换照片 · W / S 换方向 · 按住 E 看原片 · Q 并排对比 · Esc 关闭</div>
     </div>
     <div class="rtside">
      ${!d.dirs.length?`<div class="sub">AI 会先看这组照片想说什么，给整组出 3 个不同的方向，修好后在这里直接看。RAW 在你的 Mac 上处理，原片不会改动。</div>
@@ -6635,7 +6683,9 @@ function drawRT(){
     </div></div></div>`;
   const q=s=>el.querySelector(s),ids=rows.filter(r=>r.dir).map(r=>r.id);
   q('#rtx').onclick=closeRT;
-  el.querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>{RT.i=+b.dataset.k;RT.raw=false;drawRT();});
+  el.querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>{RT.i=+b.dataset.k;RT.raw=RT.pin=false;drawRT();});
+  if(q('#rtorig'))q('#rtorig').onclick=()=>{RT.pin=!RT.pin;rtShowRaw();};
+  if(q('#rtcmp'))q('#rtcmp').onclick=rtCmp;
   el.querySelectorAll('[data-dir]').forEach(b=>b.onclick=()=>rtDir(b.dataset.dir));
   if(q('#rtgo'))q('#rtgo').onclick=()=>startRetouch(RT.id);
   if(q('#rtmore'))q('#rtmore').onclick=()=>{if(confirm('让 AI 再给这组想 3 个新方向吗？现在这些会保留。'))startRetouch(RT.id,true);};
@@ -6658,16 +6708,24 @@ function drawRT(){
   if(q('#rtno'))q('#rtno').onclick=()=>rtOp('unaccept',[p.id]).then(d2=>{if(d2){toast('已撤销，成片移出了 03_Export');refreshEdits(true);}});
   if(q('#rtpx'))q('#rtpx').onclick=e=>{e.target.disabled=true;e.target.textContent='正在输出 16-bit TIFF…';rtOp('pixelmator',[p.id]).then(d2=>{if(d2)toast(`已在 Pixelmator 打开 · ${d2.file}（${d2.mb} MB）`,6000);else if(RT)drawRT();});};
 }
-function rtDir(L){const p=RT.d.rows[RT.i];if(!p.v[L]||L===p.dir)return;p.dir=L;if(p.out)p.out.same=false;drawRT();rtOp('dir',[p.id],{dir:L});}
-function rtRaw(on){if(!RT||RT.raw===on||!$('#rtbig'))return;RT.raw=on;const p=RT.d.rows[RT.i];$('#rtbig').src=on?pthumb(p,'preview'):rtUrl(p,p.dir);
-  let l=$('#rt .rtview .rtlab');if(on&&!l){l=document.createElement('span');l.className='rtlab';l.textContent='原片';$('#rt .rtview').appendChild(l);}else if(!on&&l)l.remove();}
+function rtDir(L){const p=RT.d.rows[RT.i];if(!p.v[L]||L===p.dir)return;p.dir=L;RT.pin=false;if(p.out)p.out.same=false;drawRT();rtOp('dir',[p.id],{dir:L});}
+/* the original: held (E / mouse) or pinned (◐ button); side by side shows both at once */
+function rtShowRaw(){
+  if(!RT||!RT.d||RT.cmp)return;const big=$('#rtbig');if(!big)return;const p=RT.d.rows[RT.i],on=RT.raw||RT.pin;
+  const src=on?pthumb(p,'preview'):rtUrl(p,p.dir);if(big.getAttribute('src')!==src)big.src=src;
+  let l=$('#rt .rtview>.rtlab.raw');if(on&&!l){l=document.createElement('span');l.className='rtlab raw';l.textContent='原片';$('#rt .rtview').appendChild(l);}else if(!on&&l)l.remove();
+  const b=$('#rtorig');if(b){b.classList.toggle('on',!!RT.pin);b.textContent=RT.pin?'◐ 看修过的':'◐ 原片';}
+}
+function rtRaw(on){if(!RT||RT.raw===on||RT.cmp||!$('#rtbig'))return;RT.raw=on;rtShowRaw();}
+function rtCmp(){if(!RT)return;RT.cmp=!RT.cmp;RT.raw=RT.pin=false;localStorage.setItem('pf_rtcmp',RT.cmp?'1':'');drawRT();}
 window.addEventListener('mouseup',()=>rtRaw(false));
 window.addEventListener('blur',()=>rtRaw(false));
 window.addEventListener('keyup',e=>{if(e.key.toLowerCase()==='e')rtRaw(false);});
 window.addEventListener('keydown',e=>{
   if(!RT||!RT.d||!shown('#rt')||e.metaKey||e.ctrlKey||e.altKey||['#pm','#lb','#pk'].some(shown)||/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement||{}).tagName))return;
   const k=e.key.toLowerCase(),n=RT.d.rows.length,p=RT.d.rows[RT.i];
-  if(k==='a'||k==='d'||k==='arrowleft'||k==='arrowright'){RT.i=(RT.i+(k==='a'||k==='arrowleft'?-1:1)+n)%n;RT.raw=false;drawRT();}
+  if(k==='a'||k==='d'||k==='arrowleft'||k==='arrowright'){RT.i=(RT.i+(k==='a'||k==='arrowleft'?-1:1)+n)%n;RT.raw=RT.pin=false;drawRT();}
+  else if(k==='q'){if(!e.repeat)rtCmp();}
   else if((k==='w'||k==='s')&&p.dir){const L=RT.d.dirs.map(x=>x.id).filter(x=>p.v[x]),i=L.indexOf(p.dir)+(k==='s'?1:-1);if(i>=0&&i<L.length)rtDir(L[i]);}
   else if(k==='e'){if(!e.repeat)rtRaw(true);}
   else return;
@@ -6693,9 +6751,11 @@ function sug(s,kind){
     ?`<button class="vers primary">🛠 版本与导出</button>${capBtns}<button class="post">Mark as posted</button><button class="toqueued" title="Back to 待修图发布">↩︎ 待修图</button>`
     :`${s.rt&&s.rt.n?`<button class="retouch primary" title="Preview, change by chat, accept">🪄 看自动修图 · 已采用 ${s.rt.ok}/${s.rt.n}</button>`:'<button class="retouch primary" title="AI edits the photos of this set that aren’t finished yet; you preview and decide">🪄 自动修图</button>'}${(()=>{const st=Object.values(s.edit_state||{}),n=st.filter(x=>x==='done').length;return st.length?`<button class="toready${n===st.length?' primary':''}" title="${n}/${st.length} edited">🖼 进入成图 · ${n}/${st.length}</button>`:'';})()}${capBtns}<button class="post">Mark as posted</button>${s.source==='author'?'':'<button class="unqueue" title="Shuffle sets go back to 🎲; AI sets go back to 🧠 AI 推荐">Move out</button>'}<button class="trash" title="Move to the bin – you can restore it later">🗑</button>`;
   const edit=kind==='trash'?'':AUTHOR?'<button class="addp primary" title="Pick the other photos yourself">➕ 挑照片</button><button class="aifill" title="Tell AI what you want to say; it suggests photos that fit (a few cents)">🧠 帮我找几张</button>':`<button class="fill" title="Keep your photos and fill the set back up with matching ones (free). Again = new picks.">🔁 补全</button><button class="addp" title="Pick photos to add (free)">➕ 加照片</button><button class="aifill" title="Tell AI your idea; it looks at your photos and fills the set (a few cents)">🧠 AI 补全</button>`;
-  return `<div class="sug${kind==='roll'?' roll':''}" data-id="${s.id}" data-kind="${kind}">
-   <div class="simgs">${s.photos.map((p,i)=>`<figure draggable="${kind==='trash'?'false':'true'}" data-pid="${esc(p.id)}"><div class="fw"><img draggable="false" loading="lazy" data-sh="${esc(p.shoot)}" data-st="${esc(p.stem)}" data-id="${esc(p.id)}" src="${pthumb(p,'preview')}" title="Click: view this set large · Right-click: more"><button class="rm" data-rm="${esc(p.id)}" title="Remove from this set">✕</button>${mixed&&(p.o==='h'||p.o==='v')?`<span class="ori">${p.o==='h'?'横':'竖'}</span>`:''}${s.edit_state&&s.edit_state[p.id]?`<span class="est ${STATE_LBL[s.edit_state[p.id]][1]}">${STATE_LBL[s.edit_state[p.id]][0]}</span>`:''}${p.auto?`<button class="pin" data-pin="${esc(p.id)}" title="Added by 补全 – click to keep it when you 补全 again">补 · 📌 keep</button>`:''}</div><figcaption><b>${i+1}</b> ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${p.picked?' · <span style="color:var(--pick)">picked</span>':''}${AUTHOR||p.score==null?'':` · ${p.score}/10${p.role?' · '+esc(p.role):''}`}</span>${p.subject&&kind==='roll'?`<div>${esc(p.subject)}</div>`:''}${kind==='roll'?tagline(p):''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</figcaption></figure>`).join('')}</div>
-   <div class="stxt">${s.intent?`<div class="intent">「${esc(s.intent)}」</div>`:`<div class="theme">${kind==='roll'?(s.mode==='contrast'?'🎲 对比 · ':'🎲 ')+'':''}${s.q?'🔎 '+esc(s.q)+' · ':''}${esc(s.theme||'')}</div>`}${s.removed?`<div class="sub" style="color:var(--edit)">${s.removed} photo${s.removed>1?'s':''} already posted – removed from this set</div>`:''}${mixed&&kind!=='trash'?`<div class="owarn">⚠ 横竖混在一起（横 ${nh} · 竖 ${nv}）– 一组最好统一方向：✕ 剔除少数方向的，再 🔁 补全（只会补同方向的）</div>`:''}${s.why?`<div class="sub">${esc(s.why)}</div>`:''}
+  const rb=s.rt&&s.rt.n?s.rt:null,rph=(rb&&rb.ph)||{};
+  const rtag=rb&&kind!=='roll'&&kind!=='ai'?`<div class="rttag${rb.ok===rb.n?' done':''}" title="点 🪄 看自动修图 打开">🪄 自动修过${rb.dirs?` · ${rb.dirs} 个方向`:''} · ${rb.ok===rb.n?'已全部采用':rb.ok?`已采用 ${rb.ok}/${rb.n}`:`${rb.n} 张待你看`}</div>`:'';
+  return `<div class="sug${kind==='roll'?' roll':''}" data-id="${s.id}" data-kind="${kind}" data-rt="${rtState(s)}">
+   <div class="simgs">${s.photos.map((p,i)=>`<figure draggable="${kind==='trash'?'false':'true'}" data-pid="${esc(p.id)}"><div class="fw"><img draggable="false" loading="lazy" data-sh="${esc(p.shoot)}" data-st="${esc(p.stem)}" data-id="${esc(p.id)}" src="${pthumb(p,'preview')}" title="Click: view this set large · Right-click: more">${rph[p.id]?`<span class="rtb${rph[p.id]==='ok'?' ok':''}" title="${rph[p.id]==='ok'?'自动修图已采用':'有自动修图版本，还没采用'}">🪄${rph[p.id]==='ok'?' ✓':''}</span>`:''}<button class="rm" data-rm="${esc(p.id)}" title="Remove from this set">✕</button>${mixed&&(p.o==='h'||p.o==='v')?`<span class="ori">${p.o==='h'?'横':'竖'}</span>`:''}${s.edit_state&&s.edit_state[p.id]?`<span class="est ${STATE_LBL[s.edit_state[p.id]][1]}">${STATE_LBL[s.edit_state[p.id]][0]}</span>`:''}${p.auto?`<button class="pin" data-pin="${esc(p.id)}" title="Added by 补全 – click to keep it when you 补全 again">补 · 📌 keep</button>`:''}</div><figcaption><b>${i+1}</b> ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${p.picked?' · <span style="color:var(--pick)">picked</span>':''}${AUTHOR||p.score==null?'':` · ${p.score}/10${p.role?' · '+esc(p.role):''}`}</span>${p.subject&&kind==='roll'?`<div>${esc(p.subject)}</div>`:''}${kind==='roll'?tagline(p):''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</figcaption></figure>`).join('')}</div>
+   <div class="stxt">${rtag}${s.intent?`<div class="intent">「${esc(s.intent)}」</div>`:`<div class="theme">${kind==='roll'?(s.mode==='contrast'?'🎲 对比 · ':'🎲 ')+'':''}${s.q?'🔎 '+esc(s.q)+' · ':''}${esc(s.theme||'')}</div>`}${s.removed?`<div class="sub" style="color:var(--edit)">${s.removed} photo${s.removed>1?'s':''} already posted – removed from this set</div>`:''}${mixed&&kind!=='trash'?`<div class="owarn">⚠ 横竖混在一起（横 ${nh} · 竖 ${nv}）– 一组最好统一方向：✕ 剔除少数方向的，再 🔁 补全（只会补同方向的）</div>`:''}${s.why?`<div class="sub">${esc(s.why)}</div>`:''}
     ${has?`<div class="cap">${esc(cap)}</div>`:''}
     <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">${btns}</div>
     <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">${edit}</div></div>
