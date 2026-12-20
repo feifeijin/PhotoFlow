@@ -1334,6 +1334,14 @@ def load_projects():
         p["skipped"] = []
         if p.get("edit_prompt") is None:
             p["edit_prompt"] = EDIT_PROMPT_PIXELMATOR
+    for proj in pr.values():  # parallel 🔋 rounds used to give different sets the same id – give later ones their own
+        seen = set()
+        for x in proj.get("suggestions", []) + proj.get("roll", []):
+            base, n = x["id"], 1
+            while x["id"] in seen:
+                n += 1
+                x["id"] = "%s-%d" % (base, n)
+            seen.add(x["id"])
     return pr
 
 
@@ -2188,7 +2196,7 @@ def _suggest_work(name, k=3, mode="suggest"):
         edits = {ids[k2.replace(".jpg", "")]["id"]: v for k2, v in (post.get("edits") or {}).items()
                  if k2.replace(".jpg", "") in ids}
         new.append({
-            "id": "s%d%d" % (int(time.time()), len(new)), "time": time.time(),
+            "id": "s%d%04d%d" % (int(time.time() * 1000), _rnd.randrange(10000), len(new)), "time": time.time(),
             "photos": [{"id": p["id"], "shoot": p["shoot"], "stem": p["stem"], "picked": p["picked"],
                         "score": scores[p["id"]]["score"], "edit": edits.get(p["id"], "")} for p in ps],
             "theme": post.get("theme", ""), "why": post.get("why", ""), "title": post.get("title", ""),
