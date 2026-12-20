@@ -44,6 +44,7 @@ PhotoFlow 负责把这个循环可视化、记录每张照片的修图和导出�
   - 📷 全部照片（项目分页）：`project_photo_list()` → `/api/project-photos`，按拍摄分组，可筛选（Pick / 已修完 / 在待修图·成图 / 已发布 / Rejected）和搜索；左栏按文件夹浏览（`drawFolders()` / `setFolder()`，W / S 切换，每个项目记住上次的文件夹）
   - ⧉ 相似照片叠成一摞：`apply_stacks()` / `_auto_stacks()`（同一拍摄、同方向、从这一摞第一张起 ≤5 分钟，并且和第一张或最近一张相像：32×32 灰度布局相关、轮廓相关、4×4 区域颜色接近；参数见 `STACK_*`），指纹在后台算并存 `~/Library/Caches/PhotoFlow/fingerprints.json`；每摞一张代表，🎲 / AI 只用代表（`pool_ok()`）；手动调整存在项目的 `stack_cover` / `stack_merge` / `stack_split`（`stack_edit()`），只是记录，不碰文件
   - ✍️ 作者模式（项目设置 `mode`）：一篇从一张照片 + 一句话开始（`author_new()`），其余照片自己挑；分数和 AI 配组隐藏，AI 不写副标题和正文，文案自己写（`set_text()`）
+  - 🪄 自动修图（「✅ 待修图发布」卡片）：`ai_retouch()` 让 AI 给整组出 3 个方向（菜谱 = 数字参数，`RT_RECIPE` / `rt_clean()`），`develop.js`（JXA + Core Image，读 RAW，Vision 识别人物）在本机出图；`ai_retouch_chat()` 按对话改；`retouch_op()` 采用（全分辨率 JPEG 97 4:4:4 写到 `03_Export/Web/<名>_auto.jpg`，只覆盖自己写的、没被改过的文件，EXIF 用 ImageIO 无损补回）/ 撤销（移到缓存，不删）/ 转 Pixelmator（16-bit TIFF 放进 PImages）。数据在组的 `rt` 里，模型 `PHOTOFLOW_RETOUCH_MODEL`
   - 封面/信息卡模板：`TEMPLATE_SHONAN`、`project_template()`、`save_render()`
   - 路由在 `class Handler` 的 `do_GET` / `do_POST` 里（`/api/...`、`/img`、`/video` 等）
 - `render.js`：JXA 脚本，用 ImageIO 做全分辨率裁切/转换，保留 ICC。

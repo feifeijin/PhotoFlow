@@ -4,11 +4,12 @@
 // Recipe (all optional, 0 = no change): straighten °, crop [x,y,w,h] 0–1 (after straightening, origin top-left),
 //   exposure EV, temp / tint / highlights / shadows / contrast / blacks / whites / saturation / vibrance / clarity / vignette −100…100,
 //   fade / grain 0…100, bw bool, hsl {red: [hue, sat, lum] −100…100, …}, split {shadows: [hue°, 0–100], highlights: […]},
-//   local [{area: people|background|top|bottom|left|right|spot, at [x,y], size 0–1, exposure, saturation, temp}]
+//   local [{area: people|background|top|bottom|left|right|spot, box [x,y,w,h] (people), at [x,y] (spot), size 0–1, exposure, saturation, temp}]
 ObjC.import('Foundation');
 ObjC.import('CoreGraphics');
 ObjC.import('CoreImage');
 ObjC.import('Vision');
+ObjC.import('ImageIO');
 
 const P3 = () => $.CGColorSpaceCreateWithName($('kCGColorSpaceDisplayP3'));
 const num = (v, d = 0) => (typeof v === 'number' && isFinite(v) ? v : d);
@@ -47,22 +48,24 @@ function hsl2rgb(h, s, l) {
 }
 const luma = (r, g, b) => 0.229 * r + 0.692 * g + 0.079 * b;
 function cube(R, N) {
-  const con = num(R.contrast) / 100, bl = num(R.blacks) / 100, wh = num(R.whites) / 100, fade = num(R.fade) / 100;
+  const shd = num(R.shadows) / 100, con = num(R.contrast) / 100, bl = num(R.blacks) / 100, wh = num(R.whites) / 100, fade = num(R.fade) / 100;
   const sat = num(R.saturation) / 100, vib = num(R.vibrance) / 100, hsl = R.hsl || {}, hasHsl = Object.keys(hsl).length > 0;
   const tone = v => {
     if (con > 0) v += con * 0.85 * (v * v * (3 - 2 * v) - v); else if (con < 0) v += con * 0.45 * (v - 0.45);
+    if (shd > 0) v += shd * 0.55 * v * Math.pow(1 - clamp(v), 4); 
     v += bl * 0.14 * Math.pow(1 - clamp(v), 3) * (bl < 0 ? clamp(v * 8) : 1) + wh * 0.14 * Math.pow(clamp(v), 3);
     v = clamp(v);
     return fade > 0 ? fade * 0.22 + v * (1 - fade * 0.27) : v;
   };
-  const sp = R.split || {}, tintOf = a => { if (!a || !num(a[1])) return null; const c = hsl2rgb(((a[0] % 360) + 360) % 360, 1, 0.5), y = luma(...c), k = a[1] / 100 * 0.30; return c.map(v => (v - y) * k); };
+  const sp = R.split || {}, tintOf = a => { if (!a || !num(a[1])) return null; const c = hsl2rgb(((a[0] % 360) + 360) % 360, 1, 0.5), y = luma(...c), k = a[1] / 100 * 0.22; return c.map(v => (v - y) * k); };
   const ts = tintOf(sp.shadows), th = tintOf(sp.highlights);
   const out = new Float32Array(N * N * N * 4);
   let o = 0;
   for (let bi = 0; bi < N; bi++) for (let gi = 0; gi < N; gi++) for (let ri = 0; ri < N; ri++) {
     let r = ri / (N - 1), g = gi / (N - 1), b = bi / (N - 1);
-    let y0 = luma(r, g, b), k = y0 > 1e-4 ? tone(y0) / y0 : 1;   // half by brightness (keeps hue), half per channel (natural saturation)
-    r = (tone(r) + Math.min(1, r * k)) / 2; g = (tone(g) + Math.min(1, g * k)) / 2; b = (tone(b) + Math.min(1, b * k)) / 2;
+    // partly by brightness (keeps the hue), partly per channel (natural saturation); near black only per channel, or noise turns into colour
+    const y0 = luma(r, g, b), k = y0 > 1e-4 ? tone(y0) / y0 : 1, q = 0.5 * clamp(y0 * 6 - 0.1);
+    r = tone(r) * (1 - q) + Math.min(1, r * k) * q; g = tone(g) * (1 - q) + Math.min(1, g * k) * q; b = tone(b) * (1 - q) + Math.min(1, b * k) * q;
     if (hasHsl || sat || vib || R.bw) {
       let [h, s, l] = rgb2hsl(r, g, b);
       const chroma = Math.max(r, g, b) - Math.min(r, g, b), cw = clamp(chroma * 4);
@@ -77,7 +80,7 @@ function cube(R, N) {
       r = (y1 + (R1 - y1) * sc) * lm; g = (y1 + (G1 - y1) * sc) * lm; b = (y1 + (B1 - y1) * sc) * lm;
     }
     if (ts || th) {
-      const y = clamp(luma(r, g, b)), a = Math.pow(1 - y, 2) * clamp(y * 6 + 0.25), c = y * y;
+      const y = clamp(luma(r, g, b)), a = Math.pow(1 - y, 2) * clamp(y * 5 + 0.04), c = y * y;
       if (ts) { r += ts[0] * a; g += ts[1] * a; b += ts[2] * a; }
       if (th) { r += th[0] * c; g += th[1] * c; b += th[2] * c; }
     }
@@ -101,22 +104,51 @@ function toData(f32) {
 
 /* ---- local areas: white = affected */
 const color = v => $.CIColor.colorWithRedGreenBlue(v, v, v);
-function peopleMask(img, e) {
+function vision(req, img) {
+  const h = $.VNImageRequestHandler.alloc.initWithCIImageOptions(img, $.NSDictionary.dictionary);
+  if (!h.performRequestsError($.NSArray.arrayWithObject(req), null)) return [];
+  const res = req.results, out = [];
+  for (let i = 0; res && !res.isNil() && i < res.count; i++) out.push(res.objectAtIndex(i));
+  return out;
+}
+function segment(img, e) {  // person mask of region e, as a grey image in the same place
   const req = $.VNGeneratePersonSegmentationRequest.alloc.init;
   req.qualityLevel = 0;  // accurate
-  const h = $.VNImageRequestHandler.alloc.initWithCIImageOptions(img, $.NSDictionary.dictionary);
-  if (!h.performRequestsError($.NSArray.arrayWithObject(req), null)) return null;
-  const res = req.results;
-  if (!res || !res.count) return null;
-  const m = $.CIImage.imageWithCVPixelBuffer(res.objectAtIndex(0).pixelBuffer), me = ext(m);
-  const s = m.imageByApplyingTransform($.CGAffineTransformMakeScale(e.w / me.w, e.h / me.h)).imageByApplyingTransform($.CGAffineTransformMakeTranslation(e.x, e.y));
-  // the mask is a red-channel image → grey
-  return filt('CIColorMatrix', s, {inputRVector: vec(1, 0, 0, 0), inputGVector: vec(1, 0, 0, 0), inputBVector: vec(1, 0, 0, 0)});
+  const r = vision(req, cropTo(img, e).imageByApplyingTransform($.CGAffineTransformMakeTranslation(-e.x, -e.y)));
+  if (!r.length) return null;
+  const m = $.CIImage.imageWithCVPixelBuffer(r[0].pixelBuffer), me = ext(m);
+  return cropTo(filt('CIColorMatrix', m.imageByApplyingTransform($.CGAffineTransformMakeScale(e.w / me.w, e.h / me.h)).imageByApplyingTransform($.CGAffineTransformMakeTranslation(e.x, e.y)),
+    {inputRVector: vec(1, 0, 0, 0), inputGVector: vec(1, 0, 0, 0), inputBVector: vec(1, 0, 0, 0)}), e);
+}
+function peopleMask(img, e0, box) {  // box [x,y,w,h] 0–1 (origin top-left): where the people are, if known
+  const bx = Array.isArray(box) && box.length === 4 && box.every(v => typeof v === 'number') ? box : null;
+  const x0 = bx ? clamp(bx[0] - 0.04) : 0, y0 = bx ? clamp(bx[1] - 0.04) : 0, x1 = bx ? clamp(bx[0] + bx[2] + 0.04) : 1, y1 = bx ? clamp(bx[1] + bx[3] + 0.04) : 1;
+  const e = {x: Math.round(e0.x + x0 * e0.w), y: Math.round(e0.y + (1 - y1) * e0.h), w: Math.max(8, Math.round((x1 - x0) * e0.w)), h: Math.max(8, Math.round((y1 - y0) * e0.h))};
+  // find each person first, then cut them out close up: small figures and silhouettes are missed in the whole frame
+  const bright = filt('CIExposureAdjust', img, {inputEV: $(1)}), seen = [];
+  const req = $.VNDetectHumanRectanglesRequest.alloc.init;
+  req.upperBodyOnly = false;
+  for (const src of [img, bright]) for (const o of vision(req, cropTo(src, e).imageByApplyingTransform($.CGAffineTransformMakeTranslation(-e.x, -e.y)))) {
+    const b = o.boundingBox, q = {x: b.origin.x, y: b.origin.y, w: b.size.width, h: b.size.height}, cx = q.x + q.w / 2, cy = q.y + q.h / 2;
+    if (!seen.some(s => Math.abs(s.x + s.w / 2 - cx) < s.w * 0.4 && Math.abs(s.y + s.h / 2 - cy) < s.h * 0.4)) seen.push(q);
+  }
+  let all = null;
+  if (!seen.length) { if (!bx) return null; all = segment(bright, e); }
+  for (const q of seen.slice(0, 8)) {
+    const px = Math.max(q.w * 0.45, 0.03), py = q.h * 0.25;
+    const a0 = clamp(q.x - px), b0 = clamp(q.y - py), a1 = clamp(q.x + q.w + px), b1 = clamp(q.y + q.h + py);
+    const r = {x: Math.round(e.x + a0 * e.w), y: Math.round(e.y + b0 * e.h), w: Math.round((a1 - a0) * e.w), h: Math.round((b1 - b0) * e.h)};
+    const m = segment(q.h < 0.5 ? bright : img, r);
+    if (m) all = all ? filt('CIMaximumCompositing', m, {inputBackgroundImage: all}) : m;
+  }
+  if (!all) return null;
+  const black = cropTo(filt('CIConstantColorGenerator', null, {inputColor: color(0)}), e0);
+  return cropTo(filt('CIGaussianBlur', filt('CIMorphologyMinimum', filt('CISourceOverCompositing', all, {inputBackgroundImage: black}).imageByClampingToExtent, {inputRadius: $(Math.max(e0.w, e0.h) / 1200)}), {inputRadius: $(Math.max(e0.w, e0.h) / 900)}), e0);
 }
 function areaMask(L, img, e) {
   const size = clamp(num(L.size, 0.5), 0.05, 1), pt = (x, y) => $.CIVector.vectorWithXY(e.x + x * e.w, e.y + (1 - y) * e.h);
   if (L.area === 'people' || L.area === 'background') {
-    const m = peopleMask(img, e);
+    const m = peopleMask(img, e, L.box);
     if (!m) return null;
     return L.area === 'people' ? m : filt('CIColorInvert', m, {});
   }
@@ -202,12 +234,46 @@ function develop(job) {
   return {img, e, warn};
 }
 
+// copy the camera's metadata from j.meta_from into the finished JPEG j.src → j.out without touching its pixels
+function copyMeta(j) {
+  const raw = $.CGImageSourceCreateWithURL($.NSURL.fileURLWithPath(j.meta_from), null);
+  const src = $.CGImageSourceCreateWithURL($.NSURL.fileURLWithPath(j.src), null);
+  if (!raw || !src) throw new Error('cannot read');
+  const md = $.CGImageSourceCopyMetadataAtIndex(raw, 0, null);
+  if (!md) throw new Error('no metadata');
+  const m = $.CGImageMetadataCreateMutableCopy(md);
+  // the pixels are upright and cropped; no location in shared photos
+  for (const t of ['tiff:Orientation', 'exif:PixelXDimension', 'exif:PixelYDimension', 'tiff:ImageWidth', 'tiff:ImageLength',
+                   'exif:GPSLatitude', 'exif:GPSLongitude', 'exif:GPSAltitude', 'exif:GPSLatitudeRef', 'exif:GPSLongitudeRef',
+                   'exif:GPSAltitudeRef', 'exif:GPSTimeStamp', 'exif:GPSDateStamp', 'exif:GPSMapDatum', 'exif:GPSVersionID'])
+    $.CGImageMetadataRemoveTagWithPath(m, null, $(t));
+  const dst = $.CGImageDestinationCreateWithURL($.NSURL.fileURLWithPath(j.out), $.CGImageSourceGetType(src), 1, null);
+  const opts = $.NSMutableDictionary.alloc.init;
+  opts.setObjectForKey(ObjC.castRefToObject(m), $('kCGImageDestinationMetadata'));
+  opts.setObjectForKey($.NSNumber.numberWithBool(true), $('kCGImageDestinationMergeMetadata'));
+  if (!$.CGImageDestinationCopyImageSource(dst, src, opts, null)) throw new Error('metadata copy failed');
+  return {ok: true};
+}
+
 function run(argv) {
   const jobs = JSON.parse(ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(argv[0], 4, null)));
   const ctx = $.CIContext.context, lines = [];
   for (const j of jobs) {
+    if (j.meta_from) { try { lines.push(JSON.stringify(copyMeta(j))); } catch (err) { lines.push(JSON.stringify({ok: false, error: String(err.message || err)})); } continue; }
     try {
-      const {img, e, warn} = develop(j), url = $.NSURL.fileURLWithPath(j.out), opts = $.NSMutableDictionary.alloc.init;
+      let {img, e, warn} = develop(j);
+      const url = $.NSURL.fileURLWithPath(j.out), opts = $.NSMutableDictionary.alloc.init;
+      if (j.meta) {  // keep the camera's EXIF (date, camera, lens, settings) – the pixels are already upright
+        const src = $.CGImageSourceCreateWithURL($.NSURL.fileURLWithPath(j.src), null);
+        const props = src ? ObjC.castRefToObject($.CGImageSourceCopyPropertiesAtIndex(src, 0, null)) : null;
+        if (props && !props.isNil()) {
+          const m = props.mutableCopy;
+          for (const k of ['Orientation', 'PixelWidth', 'PixelHeight', '{TIFF}', '{GPS}']) m.removeObjectForKey(k);  // no location in shared photos
+          const tiff = props.objectForKey('{TIFF}');
+          if (tiff && !tiff.isNil()) { const t = tiff.mutableCopy; t.removeObjectForKey('Orientation'); m.setObjectForKey(t, '{TIFF}'); }
+          img = img.imageBySettingProperties(m);
+        }
+      }
       let ok;
       if (j.tiff) ok = ctx.writeTIFFRepresentationOfImageToURLFormatColorSpaceOptionsError(img, url, $.kCIFormatRGBA16, P3(), opts, null);
       else {

@@ -1717,7 +1717,7 @@ def with_edit_state(sets):
 
 def is_paid(s):
     """Sets that cost tokens (built by AI, or captioned by AI) are never deleted – only moved to the bin."""
-    return s.get("source") == "ai" or bool(s.get("captioned")) or bool(s.get("ai_filled"))
+    return s.get("source") == "ai" or bool(s.get("captioned")) or bool(s.get("ai_filled")) or bool(s.get("rt"))
 
 
 def live_suggestions(proj, skipped, posted_ids):
@@ -1728,7 +1728,10 @@ def live_suggestions(proj, skipped, posted_ids):
             continue
         left = [x for x in s["photos"] if x["id"] not in posted_ids]
         if len(left) >= (1 if s.get("source") == "author" else 2):  # an author post may start with one photo
-            out.append(dict(s, photos=left, removed=len(s["photos"]) - len(left)))
+            x = dict(s, photos=left, removed=len(s["photos"]) - len(left))
+            if s.get("rt"):
+                x["rt"] = rt_brief(s)
+            out.append(x)
     return out
 
 
@@ -4321,6 +4324,564 @@ def project_photo_list(name):
     ensure_fingerprints([ph for ph in photos if not ph["rejected"]])
     return {"photos": out, "fp": {"running": FP["running"], "done": FP["done"], "total": FP["total"]}}
 
+# ---------------------------------------------------------------- 🪄 自动修图: AI proposes directions, this Mac develops them
+# Claude looks at the set and writes recipes (numbers); develop.js renders them from the RAW on this Mac. Originals are
+# only read. Everything is kept in the set (s["rt"]): directions, recipes, every earlier version and the chat.
+# "采用" writes a full-size JPEG into 03_Export/Web – never over a file PhotoFlow didn't make.
+RT_JS = os.path.join(APP_DIR, "develop.js")
+RT_DIR = os.path.join(CACHE, "retouch")
+RT_OUT = os.path.join(ROOT, "03_Export", "Web")
+RT_MODEL = os.environ.get("PHOTOFLOW_RETOUCH_MODEL", "opus")
+RT_CHAT_MODEL = os.environ.get("PHOTOFLOW_RETOUCH_CHAT_MODEL", "sonnet")
+RT_PX = 1500
+RT_LOCK = threading.Lock()
+RT_HUES = ("red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta")
+
+RT_RECIPE = """A recipe is JSON; leave out everything you don't need (0 = no change). x/y/w/h are fractions 0–1 of the whole upright
+photo, origin top-left.
+- ratio "3:4" etc., crop [x,y,w,h]: the part to keep. straighten: degrees (− = turn counter-clockwise, + = clockwise).
+- exposure: EV, −2…2. These, −100…100: temp (+ warmer), tint (+ magenta), highlights (− recovers), shadows (+ opens), contrast,
+  blacks (− deeper), whites, saturation, vibrance, clarity (− = soft), vignette (+ darkens the edges).
+- fade 0…100 (lifted, milky blacks), grain 0…100, bw true (black and white; hsl lum then sets how bright each colour becomes).
+- hsl {"red": [hue, sat, lum], …} each −100…100, for red orange yellow green aqua blue purple magenta: change one colour only.
+- split {"shadows": [hue 0–360, amount 0–100], "highlights": [hue, amount]}: colour the darks / the lights.
+- local: at most 4 of {"area": "people"|"background"|"top"|"bottom"|"left"|"right"|"spot", "exposure": EV, "saturation", "temp"}.
+  people / background need "box": [x,y,w,h] around the people. top/bottom/left/right fade out over "size" (0–1 of the photo).
+  spot is a soft circle at "at": [x,y] with "size" 0–1. Keep people exposure within ±0.8 or an outline shows.
+Useful sizes: 10–20 is visible, 40–60 is strong, 80+ is extreme. The photo you see is the untouched RAW: flat and often too
+dark – most need exposure and some contrast before anything else. Don't lift big shadows of a silhouette: they are noise."""
+
+RT_PROMPT = """You are the photo editor of a serious photographer who is tired of their photos all looking alike.
+Project: {brief}
+
+The post: {about}
+{n} photos, in this order: {files} (Read them all in one turn, parallel Read calls). They are undeveloped RAWs.
+{info}
+
+Think first about what each photo is really about and what this post wants to say. Then propose {k} DIRECTIONS for the whole set.
+A direction is a point of view, not a filter: decide what the viewer should notice or feel, then let crop, light and colour serve it.
+The directions must be clearly different from each other – different in what they say, in what they leave out, and in tone
+(for example dark vs airy, close vs far, colour vs none, warm vs cold). At least one should surprise the photographer.
+Within one direction the photos must look like they belong together (same ratio, same tonality, same colour idea), but each photo
+gets its own recipe for its own light.
+NOT wanted: the usual formula (a little less highlights, a little more shadows, slightly warmer, +10 vibrance, small vignette).
+Natural skin and believable skies, unless the idea needs otherwise. Never cut heads, hands or feet in half; keep the horizon level.
+{ratio}
+{avoid}{keep}
+{recipe}
+
+Reply with ONLY JSON, texts in Chinese:
+{{"remark": "<optional, one sentence: something the photographer should know, e.g. a fact the caption gets wrong; else \"\">",
+  "directions": [{{"name": "<2–6 字>", "idea": "<一句话，40 字以内：想让人看到什么>",
+  "photos": {{"f1": {{"note": "<一句话：这张怎么处理、为什么，不要写数值>", "r": {{<recipe>}}}}, "f2": …}}}}]}}"""
+
+RT_CHECK = """You edited these photos: sheets {sheets} in the current directory show the results, labelled direction-photo (A-f1 = direction A,
+photo f1). Read them all in one turn. f*.jpg are the undeveloped originals; read one only if you need to compare.
+Your directions and recipes:
+{recipes}
+
+{recipe}
+
+Check like a strict photo editor: people or important things cut off by the crop, crooked horizon, too dark to read on a phone,
+blown or dirty-looking sky, ugly colour cast on skin, colours so strong they look fake, halos, photos in one direction that don't
+match each other, or a direction that ended up looking like the original or like another direction. Fix only what is wrong.
+Reply with ONLY JSON: {{"fixes": [{{"id": "A-f1", "why": "<short, Chinese>", "r": {{<the full corrected recipe>}}}}]}} – an empty list if all is good."""
+
+RT_CHAT = """You are the photo editor; the photographer looks at your edit and tells you what to change.
+The post: {about}
+Direction: {direction}
+{files}
+Read the images in one turn.
+
+Current recipes:
+{recipes}
+
+Conversation so far:
+{history}
+
+The photographer now says: {message}
+
+{recipe}
+
+Do what they ask, strongly enough that they see it, and leave everything else as it is. If they are vague ("再有感觉一点"), make a
+decision and say what you chose. If something can't be done with a recipe (removing an object, adding something), say so and name
+Pixelmator's tool for it. Reply with ONLY JSON:
+{{"reply": "<1–2 句中文：改了什么、为什么，不要列数值>", "recipes": {{"<id>": {{<the full updated recipe>}}}}}}"""
+
+
+def _lim(v, lo, hi):
+    """v as a number clamped to lo…hi; 0 when it isn't a number."""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return 0
+    return 0 if v != v else max(lo, min(hi, v))
+
+
+def rt_clean(r, W, H):
+    """A safe recipe: known keys, sane ranges, crop fitted to the asked ratio and inside the photo."""
+    r = r if isinstance(r, dict) else {}
+    out = {}
+
+    def put(k, v, nd=2):
+        v = round(v, nd)
+        if v:
+            out[k] = v
+    put("exposure", _lim(r.get("exposure"), -2.5, 2.5))
+    put("straighten", _lim(r.get("straighten"), -12, 12))
+    for k in ("temp", "tint", "highlights", "shadows", "contrast", "blacks", "whites", "saturation", "vibrance", "clarity", "vignette"):
+        put(k, _lim(r.get(k), -100, 100), 1)
+    for k in ("fade", "grain"):
+        put(k, _lim(r.get(k), 0, 100), 1)
+    if r.get("bw") is True:
+        out["bw"] = True
+    hsl = {}
+    for k, v in (r.get("hsl") or {}).items() if isinstance(r.get("hsl"), dict) else ():
+        if k in RT_HUES and isinstance(v, (list, tuple)):
+            v = [round(_lim(x, -100, 100)) for x in (list(v) + [0, 0, 0])[:3]]
+            if any(v):
+                hsl[k] = v
+    if hsl:
+        out["hsl"] = hsl
+    sp = {}
+    for k in ("shadows", "highlights"):
+        v = (r.get("split") or {}).get(k) if isinstance(r.get("split"), dict) else None
+        if isinstance(v, (list, tuple)) and len(v) >= 2 and _lim(v[1], 0, 100):
+            sp[k] = [round(_lim(v[0], -360, 720)) % 360, round(_lim(v[1], 0, 100))]
+    if sp:
+        out["split"] = sp
+
+    def box(b):
+        if not (isinstance(b, (list, tuple)) and len(b) == 4):
+            return None
+        x, y, w, h = [_lim(v, 0, 1) for v in b]
+        w, h = min(w, 1 - x), min(h, 1 - y)
+        return [x, y, w, h] if w > 0.01 and h > 0.01 else None
+    loc = []
+    for L in (r.get("local") or [])[:4] if isinstance(r.get("local"), list) else ():
+        if not isinstance(L, dict) or L.get("area") not in ("people", "background", "top", "bottom", "left", "right", "spot"):
+            continue
+        lim = 1.2 if L["area"] in ("people", "background") else 2
+        n = {"area": L["area"], "exposure": round(_lim(L.get("exposure"), -lim, lim), 2),
+             "saturation": round(_lim(L.get("saturation"), -100, 100)), "temp": round(_lim(L.get("temp"), -100, 100))}
+        if not (n["exposure"] or n["saturation"] or n["temp"]):
+            continue
+        if box(L.get("box")):
+            n["box"] = [round(v, 4) for v in box(L["box"])]
+        if isinstance(L.get("at"), (list, tuple)) and len(L["at"]) == 2:
+            n["at"] = [round(_lim(v, 0, 1), 4) for v in L["at"]]
+        if L["area"] not in ("people", "background"):
+            n["size"] = round(_lim(L.get("size"), 0.05, 1) or 0.5, 3)
+        loc.append(n)
+    if loc:
+        out["local"] = loc
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*[:/x]\s*(\d+(?:\.\d+)?)\s*$", str(r.get("ratio") or ""))
+    R = float(m.group(1)) / float(m.group(2)) if m and float(m.group(2)) else None
+    R = R if R and 0.4 <= R <= 3 else None
+    c = box(r.get("crop"))
+    if R or c:
+        x, y, w, h = c or [0, 0, 1, 1]
+        pw, ph = w * W, h * H
+        if R:  # same centre and area, asked shape
+            area = pw * ph
+            pw = (area * R) ** 0.5
+            ph = pw / R
+        k = min(1, W / pw, H / ph)
+        pw, ph = pw * k, ph * k
+        k = max(1, 0.4 * max(W, H) / max(pw, ph))  # never less than 40% of the long side: keep enough pixels
+        k = min(k, W / pw, H / ph)
+        pw, ph = pw * k, ph * k
+        cx, cy = (x + w / 2) * W, (y + h / 2) * H
+        x0, y0 = max(0, min(W - pw, cx - pw / 2)), max(0, min(H - ph, cy - ph / 2))
+        out["crop"] = [round(x0 / W, 5), round(y0 / H, 5), round(pw / W, 5), round(ph / H, 5)]
+        if m:
+            out["ratio"] = "%s:%s" % (m.group(1), m.group(2))
+    return out
+
+
+def rt_path(src, r, long=RT_PX):
+    st = os.stat(src)
+    core = {k: v for k, v in r.items() if k != "ratio"}
+    sig = "%s|%s|%s|%s|%s|%s" % (src, st.st_mtime, st.st_size, long, json.dumps(core, sort_keys=True), os.path.getmtime(RT_JS))
+    h = hashlib.sha1(sig.encode("utf-8", "surrogateescape")).hexdigest()
+    return os.path.join(RT_DIR, h[:2], h + ".jpg")
+
+
+def _rt_run(jobs):
+    """Run develop.js for [{src, out, long, r, tiff}]; returns its result rows."""
+    os.makedirs(RT_DIR, exist_ok=True)
+    jf = os.path.join(RT_DIR, "jobs_%d_%d.json" % (os.getpid(), time.time() * 1000))
+    atomic_write(jf, json.dumps(jobs).encode("utf-8"))
+    try:
+        r = subprocess.run(["osascript", "-l", "JavaScript", RT_JS, jf], capture_output=True, text=True, timeout=900)
+        rows = [json.loads(x) for x in r.stdout.splitlines() if x.startswith("{")]
+        if len(rows) != len(jobs):
+            raise RuntimeError("develop.js: " + (r.stderr or r.stdout).strip()[-300:])
+        return rows
+    finally:
+        os.remove(jf)
+
+
+def rt_render(items, long=RT_PX):
+    """[(src, recipe)] → preview paths (rendered once, then cached)."""
+    paths = [rt_path(s, r, long) for s, r in items]
+    with RT_LOCK:
+        todo = {}
+        for (s, r), p in zip(items, paths):
+            if not os.path.exists(p):
+                todo[p] = {"src": s, "out": p + ".part.jpg", "long": long, "r": r}
+        for p in todo:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+        if todo:
+            for (p, j), row in zip(todo.items(), _rt_run(list(todo.values()))):
+                if not row.get("ok"):
+                    raise RuntimeError("%s: %s" % (os.path.basename(j["src"]), row.get("error")))
+                os.replace(j["out"], p)
+    return paths
+
+
+def _rt_about(s):
+    return " / ".join(filter(None, [s.get("intent") and "「%s」(the photographer's own words)" % s["intent"], s.get("theme"),
+                                    s.get("title"), s.get("why")]))[:900] or "(no theme yet)"
+
+
+def _rt_get(name, set_id):
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+    s = _find_set(proj, set_id)
+    if not s:
+        raise KeyError("Set not found")
+    return pname, proj, s
+
+
+def _rt_job(name, set_id, mode, step, work):
+    if AI["running"]:
+        raise ValueError("AI is already working")
+    AI.update(running=True, step=step, done=0, total=1, error=None, project=name, cost=0.0, mode=mode, set=set_id,
+              job=time.time(), prefix="", stop=False)
+
+    def run():
+        run_dir = os.path.join(CACHE, "ai", "rt%d" % int(time.time() * 1000))
+        try:
+            os.makedirs(run_dir, exist_ok=True)
+            work(run_dir)
+            AI.update(done=1)
+        except Exception as e:
+            AI["error"] = str(e)
+            AI["step"] = "Error"
+        finally:
+            AI["running"] = False
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+    threading.Thread(target=run, daemon=True).start()
+    return dict(AI)
+
+
+def rt_brief(s):
+    ph = s["rt"].get("ph", {})
+    return {"n": sum(p["id"] in ph for p in s["photos"]), "ok": sum(bool((ph.get(p["id"]) or {}).get("out")) for p in s["photos"])}
+
+
+def ai_retouch(name, set_id, more=False):
+    """First time: 3 directions for the photos not finished yet. more: 3 further directions (earlier ones stay).
+    Photos added to the set later get the directions the set already has."""
+    pname, proj, s = _rt_get(name, set_id)
+    rt = s.get("rt") or {}
+    have = rt.get("ph", {})
+    idx = edit_index()
+    state = {p["id"]: photo_edit_state(p["stem"], idx) for p in s["photos"]}
+    if rt.get("dirs") and not more:
+        todo, same = [p for p in s["photos"] if p["id"] not in have], True
+    elif rt.get("dirs"):
+        todo, same = [p for p in s["photos"] if p["id"] in have] or list(s["photos"]), False
+    else:
+        todo, same = [p for p in s["photos"] if state[p["id"]][0] != "done"] or list(s["photos"]), False
+    todo = [p for p in todo if _raw_src(p)][:9]
+    if not todo:
+        raise ValueError("这一组没有需要修的照片")
+
+    def work(d):
+        dirs = rt.get("dirs", [])
+        srcs = {p["id"]: _raw_src(p) for p in todo}
+        AI["step"] = "🪄 正在显影 %d 张 RAW…" % len(todo)
+        plain = rt_render([(srcs[p["id"]], {}) for p in todo], 1200)
+        ids, dims, info = {}, {}, []
+        for i, (p, f) in enumerate(zip(todo, plain)):
+            fid = "f%d" % (i + 1)
+            shutil.copyfile(f, os.path.join(d, fid + ".jpg"))
+            ids[fid], dims[fid] = p, img_size(f)
+            x = exif_info(srcs[p["id"]])
+            info.append("- %s: %d×%d, taken %s, %s" % (fid, *dims[fid], str(x.get("taken", "?"))[:16], p.get("subject") or
+                                                       proj["scores"].get(p["id"], {}).get("subject", "")))
+        done = [p for p in s["photos"] if p not in todo and state[p["id"]][1]]
+        for i, p in enumerate(done[:3]):  # what the photographer already finished sets the bar
+            if sips(state[p["id"]][1], os.path.join(d, "m%d.jpg" % (i + 1)), ["-s", "format", "jpeg", "-Z", "900"]):
+                info.append("- m%d.jpg: already finished by the photographer and in the same post – read it too; your photos "
+                            "must sit well next to it" % (i + 1))
+        tall = sum(h > w for w, h in dims.values()) * 2 >= len(dims)
+        ratio = ("Ratio: the post is for 小红书. One ratio per direction, for all its photos: %s."
+                 % ("3:4 normally; 4:5 or 1:1 if the idea gains from it" if tall else
+                    "4:3 normally; 3:2, 1:1 or 16:9 if the idea gains from it; 2:1 only if the idea depends on it"))
+        used = proj.get("rt_used", [])[-12:]
+        avoid = ("Treatments used in recent posts – don't repeat them:\n%s\n" % "\n".join("- " + u for u in used)) if used else ""
+        if dirs and not same:
+            avoid += "Directions this set already has – propose something else:\n%s\n" % "\n".join("- %s: %s" % (x["name"], x["idea"]) for x in dirs)
+        keep = ("These directions are already chosen for this post; use exactly them, in this order, same names:\n%s\n"
+                % "\n".join("- %s: %s | example recipe: %s" % (x["name"], x["idea"], json.dumps(next(
+                    (v[x["id"]]["r"] for v in (h["v"] for h in have.values()) if x["id"] in v), {}), ensure_ascii=False)) for x in dirs)) if same else ""
+        AI["step"] = "🪄 AI 在看这组照片，想 %d 个不同的方向…" % (len(dirs) if same else 3)
+        res, cost = claude_json(RT_PROMPT.format(brief=proj["brief"] or pname, about=_rt_about(s), n=len(ids), k=len(dirs) if same else 3,
+                                                 files=", ".join(f + ".jpg" for f in ids), info="\n".join(info), ratio=ratio,
+                                                 avoid=avoid, keep=keep, recipe=RT_RECIPE), d, model=RT_MODEL, effort="medium")
+        AI["cost"] += cost or 0
+        got = [x for x in res.get("directions", []) if isinstance(x, dict) and isinstance(x.get("photos"), dict)]
+        if not got:
+            raise RuntimeError("AI 没有给出可用的方案，再试一次")
+        letters = [x["id"] for x in dirs] if same else \
+            [c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if c not in {x["id"] for x in dirs}]
+        plan, new = [], {}
+        for L, x in zip(letters, got[:len(dirs) if same else 3]):
+            plan.append({"id": L, "name": str(x.get("name") or L)[:20], "idea": str(x.get("idea") or "")[:120]})
+            for fid in ids:
+                v = x["photos"].get(fid) or {}
+                new["%s-%s" % (L, fid)] = {"r": rt_clean(v.get("r"), *dims[fid]), "note": str(v.get("note") or "")[:200]}
+        pid = lambda key: ids[key.split("-")[1]]["id"]
+        AI["step"] = "🪄 正在修 %d 张…" % len(new)
+        rt_render([(srcs[pid(k)], v["r"]) for k, v in new.items()])
+        # second look: the AI checks its own results and corrects what went wrong
+        try:
+            AI["step"] = "🪄 AI 在检查自己修的效果…"
+            sheets = []
+            for x in plan:
+                items = [(rt_render([(srcs[pid(k)], v["r"])])[0], k) for k, v in new.items() if k.startswith(x["id"] + "-")]
+                f = "sheet%s.jpg" % x["id"]
+                if contact_sheet(items, os.path.join(d, f), min(3, len(items)), 620, 640):
+                    sheets.append(f)
+            if sheets:
+                txt = "\n".join("%s %s – %s" % (x["id"], x["name"], x["idea"]) for x in plan) + "\n" + \
+                    "\n".join("%s: %s" % (k, json.dumps(v["r"], ensure_ascii=False)) for k, v in new.items())
+                fix, cost = claude_json(RT_CHECK.format(sheets=", ".join(sheets), recipes=txt, recipe=RT_RECIPE), d,
+                                        timeout=240, model=RT_CHAT_MODEL, effort="low")  # slow → skipped, the first version stays
+                AI["cost"] += cost or 0
+                for x in fix.get("fixes", []):
+                    if x.get("id") in new and isinstance(x.get("r"), dict):
+                        new[x["id"]]["r"] = rt_clean(x["r"], *dims[x["id"].split("-")[1]])
+                AI["step"] = "🪄 正在出最后的预览…"
+                rt_render([(srcs[pid(k)], v["r"]) for k, v in new.items()])
+        except Exception as e:
+            if stopping():
+                raise
+            print("retouch check:", e)  # the first version is still good to show
+        with PROJ_LOCK:
+            pr = load_projects()
+            x = _find_set(pr[pname], set_id)
+            if not x:
+                raise RuntimeError("Set was removed meanwhile")
+            R = x.setdefault("rt", {"dirs": [], "ph": {}})
+            if str(res.get("remark") or "").strip():
+                R["remark"] = str(res["remark"]).strip()[:300]
+            if not same:
+                R["dirs"] += plan
+            for k, v in new.items():
+                L = k.split("-")[0]
+                ph = R["ph"].setdefault(pid(k), {"dir": L, "v": {}, "chat": []})
+                ph["v"][L] = dict(v, hist=[])
+                if not same and L == plan[0]["id"] and not ph.get("out"):
+                    ph["dir"] = L
+            R["t"] = time.time()
+            pr[pname].setdefault("runs", []).append({"time": time.time(), "mode": "retouch", "scored": 0, "cost": round(AI["cost"], 4)})
+            save_projects(pr)
+        AI["step"] = "🪄 修好了 %d 张，%d 个方向" % (len(ids), len(plan))
+    return _rt_job(name, set_id, "retouch", "🪄 准备照片…", work)
+
+
+def ai_retouch_chat(name, set_id, photo, message, whole=False):
+    pname, proj, s = _rt_get(name, set_id)
+    R = s.get("rt") or {}
+    message = str(message or "").strip()[:1000]
+    if not message:
+        raise ValueError("说说哪里不满意")
+    ph = R.get("ph", {}).get(photo)
+    if not ph:
+        raise ValueError("这张照片还没有自动修过")
+    L = ph["dir"]
+    todo = [p for p in s["photos"] if p["id"] in R["ph"] and L in R["ph"][p["id"]]["v"] and (whole or p["id"] == photo) and _raw_src(p)]
+
+    def work(d):
+        ids, dims, lines = {}, {}, []
+        cur = {p["id"]: R["ph"][p["id"]]["v"][L]["r"] for p in todo}
+        AI["step"] = "🪄 AI 在看你说的地方…"
+        now = rt_render([(_raw_src(p), cur[p["id"]]) for p in todo])
+        plain = rt_render([(_raw_src(p), {}) for p in todo], 1200)
+        for i, p in enumerate(todo):
+            fid = "f%d" % (i + 1)
+            ids[fid], dims[fid] = p, img_size(plain[i])
+            sips(now[i], os.path.join(d, fid + "_now.jpg"), ["-Z", "1200"])
+            shutil.copyfile(plain[i], os.path.join(d, fid + "_raw.jpg"))
+            lines.append("- %s: %s_now.jpg = your current edit, %s_raw.jpg = the whole undeveloped photo (%d×%d)" % (fid, fid, fid, *dims[fid]))
+        x = next((x for x in R["dirs"] if x["id"] == L), {"name": L, "idea": ""})
+        hist = "\n".join("%s: %s" % ("Photographer" if m["role"] == "you" else "You", m["text"]) for m in ph.get("chat", [])[-8:]) or "(none)"
+        res, cost = claude_json(RT_CHAT.format(about=_rt_about(s), direction="%s – %s" % (x["name"], x["idea"]), files="\n".join(lines),
+                                               recipes="\n".join("%s: %s" % (f, json.dumps(cur[p["id"]], ensure_ascii=False)) for f, p in ids.items()),
+                                               history=hist, message=message, recipe=RT_RECIPE), d, model=RT_CHAT_MODEL, effort="low")
+        AI["cost"] += cost or 0
+        new = {ids[f]["id"]: rt_clean(r, *dims[f]) for f, r in (res.get("recipes") or {}).items() if f in ids and isinstance(r, dict)}
+        new = {k: v for k, v in new.items() if v != cur[k]}
+        if new:
+            AI["step"] = "🪄 正在重新修…"
+            rt_render([(_raw_src(p), new[p["id"]]) for p in todo if p["id"] in new])
+        with PROJ_LOCK:
+            pr = load_projects()
+            y = _find_set(pr[pname], set_id)
+            if not y or photo not in (y.get("rt") or {}).get("ph", {}):
+                raise RuntimeError("Set was removed meanwhile")
+            for k, r in new.items():
+                v = y["rt"]["ph"][k]["v"][L]
+                v["hist"] = (v.get("hist", []) + [{"r": v["r"], "note": v.get("note", "")}])[-30:]
+                v["r"] = r
+                v["note"] = str(res.get("reply") or v.get("note", ""))[:300]  # the note describes the current version
+            chat = y["rt"]["ph"][photo].setdefault("chat", [])
+            chat += [{"role": "you", "text": message + ("（整组）" if whole else ""), "dir": L, "time": time.time()},
+                     {"role": "ai", "text": str(res.get("reply") or ("改好了。" if new else "这次没有改动。"))[:600], "dir": L,
+                      "time": time.time(), "cost": round(AI["cost"], 4)}]
+            y["rt"]["ph"][photo]["chat"] = chat[-60:]
+            pr[pname].setdefault("runs", []).append({"time": time.time(), "mode": "retouch-chat", "scored": 0, "cost": round(AI["cost"], 4)})
+            save_projects(pr)
+        AI["step"] = "🪄 改好了 %d 张" % len(new) if new else "🪄 没有改动"
+    return _rt_job(name, set_id, "rtchat", "🪄 …", work)
+
+
+def retouch_payload(name, set_id):
+    pname, proj, s = _rt_get(name, set_id)
+    R = s.get("rt") or {}
+    idx = edit_index()
+    rows = []
+    for p in s["photos"]:
+        src, h = _raw_src(p), R.get("ph", {}).get(p["id"])
+        row = {"id": p["id"], "shoot": p["shoot"], "stem": p["stem"], "state": photo_edit_state(p["stem"], idx)[0], "v": {}, "chat": []}
+        if h and src:
+            row.update(dir=h["dir"], chat=h.get("chat", []),
+                       v={L: {"k": os.path.basename(rt_path(src, v["r"]))[:12], "note": v.get("note", ""), "undo": len(v.get("hist", []))}
+                          for L, v in h["v"].items()})
+            o = h.get("out")
+            if o and os.path.exists(os.path.join(ROOT, o["path"])):
+                row["out"] = {"dir": o["dir"], "path": o["path"], "same": o["dir"] == h["dir"] and o["r"] == h["v"].get(h["dir"], {}).get("r")}
+        rows.append(row)
+    return {"set": set_id, "title": s.get("intent") or s.get("title") or s.get("theme") or "", "dirs": R.get("dirs", []), "rows": rows,
+            "remark": R.get("remark", "")}
+
+
+def rt_image(name, set_id, photo, L):
+    pname, proj, s = _rt_get(name, set_id)
+    p = next(x for x in s["photos"] if x["id"] == photo)
+    with open(rt_render([(_raw_src(p), s["rt"]["ph"][photo]["v"][L]["r"])])[0], "rb") as f:
+        return f.read()
+
+
+def _rt_ours(o):
+    """The file an earlier 采用 wrote, if it is still exactly that file."""
+    f = os.path.join(ROOT, o["path"]) if o else ""
+    try:
+        st = os.stat(f)
+        return f if st.st_size == o["size"] and abs(st.st_mtime - o["mtime"]) < 2 else None
+    except OSError:
+        return None
+
+
+def rt_master(src, r, out, tiff=False):
+    """Full-size, 16-bit develop → JPEG 97 4:4:4 (or a 16-bit TIFF) with the Display P3 profile."""
+    tmp = os.path.join(RT_DIR, "full_%d.tif" % (time.time() * 1000))
+    part = out + PART + (".tif" if tiff else ".jpg")
+    meta = out + PART + ".meta" + (".tif" if tiff else ".jpg")
+    try:
+        with RT_LOCK:
+            row = _rt_run([{"src": src, "out": tmp if MAGICK else part, "long": 0, "r": r, "tiff": bool(MAGICK) or tiff, "meta": True}])[0]
+        if not row.get("ok"):
+            raise RuntimeError(row.get("error") or "develop failed")
+        if MAGICK:
+            opts = ["-compress", "zip"] if tiff else ["-quality", "97", "-sampling-factor", "4:4:4"]
+            q = subprocess.run([MAGICK, tmp] + opts + [part], capture_output=True, text=True, timeout=300)
+            if q.returncode:
+                raise RuntimeError("ImageMagick: " + q.stderr[-300:])
+            # ImageMagick drops the camera's EXIF: ImageIO adds it back without re-encoding the pixels
+            with RT_LOCK:
+                row = _rt_run([{"meta_from": src, "src": part, "out": meta}])[0]
+            if row.get("ok"):
+                os.replace(meta, part)
+        os.replace(part, out)
+    finally:
+        for f in (tmp, part, meta):
+            if os.path.exists(f):
+                os.remove(f)
+
+
+def retouch_op(name, set_id, op, ids=None, L=None):
+    pname, proj, s = _rt_get(name, set_id)
+    ids = [i for i in (ids or []) if i in (s.get("rt") or {}).get("ph", {})]
+    if not ids:
+        raise ValueError("No photos")
+    by = {p["id"]: p for p in s["photos"]}
+    files = {}
+    if op == "accept":
+        os.makedirs(RT_OUT, exist_ok=True)
+        for i in ids:
+            h, src = s["rt"]["ph"][i], _raw_src(by[i])
+            r, n = h["v"][h["dir"]]["r"], 1
+            out = _rt_ours(h.get("out"))  # our own untouched file is updated in place …
+            while not out:                 # … otherwise a free name: never over somebody else's file
+                f = os.path.join(RT_OUT, "%s_auto%s.jpg" % (by[i]["stem"], "" if n == 1 else n))
+                out, n = (None if os.path.exists(f) else f), n + 1
+            rt_master(src, r, out)
+            st = os.stat(out)
+            files[i] = {"path": os.path.relpath(out, ROOT), "size": st.st_size, "mtime": st.st_mtime, "dir": h["dir"], "r": r, "t": time.time()}
+    elif op == "pixelmator":
+        i, ctx = ids[0], scan()
+        shoot = by[i]["shoot"]
+        d = os.path.join(EDITED, ctx["ed_map"][shoot][0] if ctx["ed_map"].get(shoot) else shoot)
+        os.makedirs(d, exist_ok=True)
+        n, out = 1, os.path.join(d, by[i]["stem"] + "_auto.tif")
+        while os.path.exists(out):
+            n += 1
+            out = os.path.join(d, "%s_auto%d.tif" % (by[i]["stem"], n))
+        h = s["rt"]["ph"][i]
+        rt_master(_raw_src(by[i]), h["v"][h["dir"]]["r"], out, tiff=True)
+        app = next((a["path"] for a in detect_apps() if "Pixelmator" in a["name"]), None)
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "-a", app, out] if app else ["open", out])
+        return dict(retouch_payload(name, set_id), file=os.path.relpath(out, ROOT), mb=round(os.path.getsize(out) / 1e6))
+    with PROJ_LOCK:
+        pr = load_projects()
+        x = _find_set(pr[pname], set_id)
+        R = x["rt"]
+        for i in ids:
+            h = R["ph"].get(i)
+            if not h:
+                continue
+            if op == "dir" and L in h["v"]:
+                h["dir"] = L
+            elif op == "undo":
+                v = h["v"][h["dir"]]
+                if v.get("hist"):
+                    v.update(v["hist"].pop())
+            elif op == "accept":
+                h["out"] = files[i]
+                d = next((y for y in R["dirs"] if y["id"] == h["dir"]), None)
+                line = "%s: %s" % (d["name"], d["idea"]) if d else ""
+                if line and line not in pr[pname].get("rt_used", [])[-12:]:
+                    pr[pname]["rt_used"] = (pr[pname].get("rt_used", []) + [line])[-40:]
+            elif op == "unaccept":  # only a file we made and nobody changed; it is moved aside, not deleted
+                f = _rt_ours(h.get("out"))
+                if h.get("out") and not f and os.path.exists(os.path.join(ROOT, h["out"]["path"])):
+                    raise ValueError("这个文件后来被改过，PhotoFlow 不会动它：" + h["out"]["path"])
+                if f:
+                    os.makedirs(os.path.join(RT_DIR, "undone"), exist_ok=True)
+                    shutil.move(f, os.path.join(RT_DIR, "undone", "%d_%s" % (time.time(), os.path.basename(f))))
+                h.pop("out", None)
+        save_projects(pr)
+    return retouch_payload(name, set_id)
+
+
 # ---------------------------------------------------------------- server
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -4432,6 +4993,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(template_payload(q.get("name", "")))
             elif u.path == "/api/project-photos":
                 self.json(project_photo_list(q.get("name", "")))
+            elif u.path == "/api/retouch":
+                self.json(retouch_payload(q.get("name", ""), q.get("set", "")))
+            elif u.path == "/rt":
+                self.send(rt_image(q.get("name", ""), q.get("set", ""), q.get("photo", ""), q.get("dir", "")), "image/jpeg", cache=True)
             elif u.path == "/api/usage":
                 self.json(claude_usage(max(0, min(600, float(q.get("age", 60))))))
             elif u.path == "/api/author-pool":
@@ -4568,6 +5133,13 @@ class Handler(BaseHTTPRequestHandler):
             elif u == "/api/roll":
                 self.json(local_roll(body.get("name", ""), max(1, min(60, int(body.get("n", 10)))),
                                      "top" if body.get("where") == "top" else "bottom"))
+            elif u == "/api/ai-retouch":
+                self.json(ai_retouch(body.get("name", ""), body.get("set", ""), bool(body.get("more"))))
+            elif u == "/api/ai-retouch-chat":
+                self.json(ai_retouch_chat(body.get("name", ""), body.get("set", ""), body.get("photo", ""), body.get("message", ""),
+                                          bool(body.get("whole"))))
+            elif u == "/api/retouch":
+                self.json(retouch_op(body.get("name", ""), body.get("set", ""), body.get("op", ""), body.get("ids"), body.get("dir")))
             elif u == "/api/stack":
                 self.json(stack_edit(body.get("name", ""), body.get("op", ""), body.get("ids")))
             elif u == "/api/author-new":
@@ -4894,6 +5466,33 @@ span.st-raw,span.st-editing,span.st-done{padding:0 5px;border-radius:3px;font-si
 .stkbar button.on{background:var(--pick);color:#05210e;border-color:var(--pick)}
 .kwbox{display:inline-flex;gap:6px;align-items:center}
 #rollq{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:5px 8px;width:220px}
+#rt{position:fixed;inset:0;z-index:24;background:rgba(0,0,0,.8);display:none;align-items:center;justify-content:center}
+.rtbox{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px;width:min(1500px,97vw);height:95vh;display:flex;flex-direction:column;gap:8px}
+.rtmain{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:14px}
+.rtleft{display:flex;flex-direction:column;min-height:0;min-width:0;gap:8px}
+.rtview{position:relative;flex:1;min-height:0;display:flex;align-items:center;justify-content:center;background:#0c0c0c;border-radius:8px;overflow:hidden}
+.rtview>img{max-width:100%;max-height:100%;object-fit:contain;display:block;-webkit-user-drag:none;user-select:none}
+#rtbig{cursor:pointer}
+.rtlab{position:absolute;left:10px;top:10px;font-size:12px;font-weight:600;padding:2px 9px;border-radius:5px;background:rgba(0,0,0,.7);color:#fff}
+.rtwait{position:absolute;inset:0;display:flex;flex-direction:column;gap:10px;align-items:center;justify-content:center;background:rgba(0,0,0,.62);text-align:center;padding:20px}
+.rtstrip{display:flex;gap:6px;overflow-x:auto;flex:none;justify-content:center}
+.rtstrip button{position:relative;padding:0;border:2px solid transparent;border-radius:6px;background:#000;height:78px;flex:none;overflow:hidden}
+.rtstrip button.on{border-color:var(--text)}
+.rtstrip img{height:100%;display:block}
+.rtstrip .ok{position:absolute;right:3px;bottom:3px;font-size:10px;font-weight:700;padding:0 5px;border-radius:4px;background:var(--pick);color:#05210e}
+.rtkeys{text-align:center;font-size:11px;opacity:.6}
+.rtside{display:flex;flex-direction:column;gap:9px;min-height:0;overflow:auto;padding-right:2px}
+.rtside>*{flex:none}
+.rtdirs{display:flex;flex-direction:column;gap:5px;max-height:38vh;overflow:auto}
+.rtdirs button{display:flex;gap:9px;align-items:center;text-align:left;white-space:normal;padding:5px;border-radius:8px;line-height:1.35}
+.rtdirs button.on{border-color:var(--pick);background:var(--panel2)}
+.rtdirs img{width:62px;height:62px;object-fit:cover;border-radius:5px;flex:none}
+.rtnote{font-size:13px;line-height:1.5}
+.rtremark{font-size:12px;line-height:1.5;color:var(--edit)}
+.rtside .rtchat{flex:1 1 90px;min-height:70px;overflow:auto;display:flex;flex-direction:column;gap:6px}
+#rtmsg{width:100%;box-sizing:border-box;font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:7px 9px;resize:vertical}
+.rtdone{display:flex;gap:6px;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:9px}
+@media (max-width:900px){.rtbox{height:97vh;overflow:auto}.rtmain{grid-template-columns:minmax(0,1fr);flex:none}.rtview{height:52vh;flex:none}.rtside{overflow:visible}}
 </style></head><body><div id="app"></div><div class="toast" id="toast"></div>
 <script>
 const $=(s,e=document)=>e.querySelector(s);
@@ -5272,6 +5871,7 @@ function bindCards(root){
     if(dis)dis.onclick=()=>api('/api/project',{name:P.name,dislike_roll:id}).then(()=>{card.remove();dropFromFeed(id);toast('Won’t show this combination again');}).catch(e=>toast(e.message));
     if(q('.post'))q('.post').onclick=()=>{const url=askLink();if(url!==null)upd({post:id,url}).then(()=>toast('Marked as posted'));};
     if(q('.skip'))q('.skip').onclick=()=>upd({skip:id});
+    if(q('.retouch'))q('.retouch').onclick=()=>openRetouch(id,true);
     if(q('.txt'))q('.txt').onclick=()=>editText(id);
     if(q('.copy'))q('.copy').onclick=()=>{const t=q('.cap').innerText;navigator.clipboard.writeText(t).then(()=>toast('Copied'),()=>toast('Copy failed'));};
     if(q('.fill'))q('.fill').onclick=()=>editSet(id,'fill').then(s=>s&&toast('补全 – your photos kept, the rest drawn to match'));
@@ -5311,7 +5911,7 @@ async function aiPoll(first){
   if(a.running){aiTimer=setTimeout(aiPoll,1500);watchJob(a);}
 }
 let AIJOB=null,JOBT=null,JUMPSET=null;
-const JOBNAME={batch:'🔋 用完额度',card:'✨ 封面 & 信息卡文字',template:'🎨 模板',fill:'🧠 AI 补全',caption:'✍️ 文案',suggest:'🧠 AI 重新配组',analyze:'🔍 照片分析'};
+const JOBNAME={retouch:'🪄 自动修图',rtchat:'🪄 修改',batch:'🔋 用完额度',card:'✨ 封面 & 信息卡文字',template:'🎨 模板',fill:'🧠 AI 补全',caption:'✍️ 文案',suggest:'🧠 AI 重新配组',analyze:'🔍 照片分析'};
 function watchJob(a){
   if(!a||!a.running)return;
   if(!AIJOB||AIJOB.job!==a.job){AIJOB={job:a.job,mode:a.mode,set:a.set,project:a.project};markBusy();}
@@ -5319,10 +5919,10 @@ function watchJob(a){
 }
 async function pollJob(){
   if(!AIJOB)return;let a;try{a=await api('/api/ai');}catch(e){JOBT=setTimeout(pollJob,3000);return;}
-  if(a.running&&a.job===AIJOB.job){markBusy(a.step);if(AIJOB.mode==='batch'&&a.rounds!==AIJOB.rounds){AIJOB.rounds=a.rounds;batchCount();}
+  if(a.running&&a.job===AIJOB.job){AIJOB.step=a.step;const rs=$('#rtstep');if(rs)rs.textContent=a.step;markBusy(a.step);if(AIJOB.mode==='batch'&&a.rounds!==AIJOB.rounds){AIJOB.rounds=a.rounds;batchCount();}
     JOBT=setTimeout(pollJob,1500);return;}
   const job=AIJOB;AIJOB=null;markBusy();
-  if(a.error&&a.job===job.job){notice(`⚠ ${JOBNAME[job.mode]||'AI'} failed: ${a.error}`,job);if(job.set)refreshVersions(job.set,true,true);return;}
+  if(a.error&&a.job===job.job){notice(`⚠ ${JOBNAME[job.mode]||'AI'} failed: ${a.error}`,job);if(job.set)refreshVersions(job.set,true,true);if(RT)loadRT();return;}
   // refresh what changed – in place, without jumping
   let P2=null;try{P2=await api('/api/project?name='+encodeURIComponent(job.project));}catch(e){}
   const here=view==='project'&&PRJ&&PRJ.name===job.project;
@@ -5331,8 +5931,10 @@ async function pollJob(){
     else{const d=app.querySelector('.dash'),y=d?d.scrollTop:0;await openProject(job.project);const d2=app.querySelector('.dash');if(d2)d2.scrollTop=y;}
   }
   const cost=a.cost?` · $${a.cost.toFixed(2)}`:'';
+  if((job.mode==='retouch'||job.mode==='rtchat')&&RT&&RT.id===job.set){await loadRT();toast(a.step+cost,4000);return;}  // you are looking at it
   const msg=job.mode==='fill'?`${JOBNAME.fill} done – ${a.step.replace(/^AI 补全 done – /,'')}${cost}`
     :job.mode==='caption'?`${JOBNAME.caption} ready${cost}`
+    :job.mode==='retouch'||job.mode==='rtchat'?a.step+cost
     :job.mode==='batch'?a.step
     :job.mode==='card'?`${JOBNAME.card} ready – check the yellow fields${cost}`
     :job.mode==='suggest'?`${JOBNAME.suggest} done – new sets in 🧠 AI 推荐${cost}`
@@ -5397,6 +5999,7 @@ function tabOfSet(id){
 function goToSet(job){
   const here=view==='project'&&PRJ&&PRJ.name===job.project;
   if(!here){JUMPSET=job;location.hash='#/project/'+encodeURIComponent(job.project);return;}
+  if(job.mode==='retouch'||job.mode==='rtchat'){setTab(tabOfSet(job.set));openRetouch(job.set);return;}
   if(!job.set){setTab('ai');app.querySelector('.dash').scrollTo({top:0,behavior:'smooth'});return;}
   setTab(tabOfSet(job.set));
   const c=app.querySelector(`.sug[data-id="${job.set}"]`);if(!c){toast('That set is no longer on this page');return;}
@@ -5846,6 +6449,8 @@ const shown=id=>{const x=$(id);return !!x&&!!x.style.display&&x.style.display!==
 window.addEventListener('keydown',e=>{if(e.key!=='Escape')return;
   if(shown('#pm'))$('#pm').style.display='none';
   else if(shown('#lb'))closeLB();
+  else if(shown('#pk')&&shown('#rt')){const k=$('#pk');(k._close||(()=>{k.style.display='none';}))();}
+  else if(shown('#rt'))closeRT();
   else if(shown('#crp')){const c=$('#crpcancel');if(c)c.click();}
   else if(shown('#ver')){const v=$('#ver');(v._close||(()=>{v.style.display='none';}))();}
   else if(shown('#pk')){const k=$('#pk');(k._close||(()=>{k.style.display='none';}))();}
@@ -5894,7 +6499,7 @@ function setFolder(d){
 document.addEventListener('keydown',e=>{
   if(view!=='project'||PTAB!=='photos'||!PH||e.metaKey||e.ctrlKey||e.altKey)return;
   const k=e.key.toLowerCase();if(k!=='w'&&k!=='s')return;
-  if(/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement||{}).tagName)||['#lb','#pk','#ver','#crp','#pm'].some(shown))return;
+  if(/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement||{}).tagName)||['#lb','#pk','#ver','#crp','#pm','#rt'].some(shown))return;
   const all=['',...phFolders()],i=all.indexOf(PHD)+(k==='s'?1:-1);
   e.preventDefault();if(i>=0&&i<all.length)setFolder(all[i]);
 });
@@ -5970,6 +6575,103 @@ function openStack(anchor){
 }
 function phTop(){const d=app.querySelector('.dash'),tb=$('#ptabs');if(!d||!tb||!tb.previousElementSibling)return;
   const top=tb.previousElementSibling.getBoundingClientRect().bottom-d.getBoundingClientRect().top+d.scrollTop;if(d.scrollTop>top)d.scrollTop=top;}
+/* ------------------------------------------------ 🪄 自动修图: preview, compare, talk, accept */
+let RT=null;  // {id, d: payload, i: photo index, whole: chat for the whole set, raw: showing the original}
+function rtEl(){let el=$('#rt');if(!el){el=document.createElement('div');el.id='rt';document.body.appendChild(el);
+    bindBackdrop(el,t=>t===el,closeRT);}return el;}
+function closeRT(){const el=$('#rt'),t=el&&el.querySelector('#rtmsg');
+  if(t&&t.value.trim()&&!confirm('你写的修改意见还没发送，关掉会丢失。确定关闭吗？'))return;if(el)el.style.display='none';RT=null;}
+const rtUrl=(p,L)=>`/rt?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(RT.id)}&photo=${encodeURIComponent(p.id)}&dir=${L}&k=${p.v[L].k}`;
+const rtBusy=()=>AIJOB&&(AIJOB.mode==='retouch'||AIJOB.mode==='rtchat')&&RT&&AIJOB.set===RT.id?AIJOB:null;
+function startRetouch(id,more){
+  return api('/api/ai-retouch',{name:PRJ.name,set:id,more:!!more}).then(a=>{watchJob(a);aiPoll();if(RT&&RT.id===id)drawRT();}).catch(e=>toast(e.message,5000));}
+async function openRetouch(id,start){
+  const el=rtEl();RT={id,d:null,i:0,whole:false,raw:false};el.style.display='flex';el.innerHTML='<div class="rtbox"><div class="sub">Loading…</div></div>';
+  await loadRT();
+  if(RT&&RT.id===id&&start&&!RT.d.dirs.length)startRetouch(id);
+}
+async function loadRT(){
+  if(!RT)return;const id=RT.id;let d;
+  try{d=await api(`/api/retouch?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(id)}`);}catch(e){toast(e.message);return;}
+  if(!RT||RT.id!==id)return;
+  const first=!RT.d;RT.d=d;RT.i=Math.min(RT.i,Math.max(0,d.rows.length-1));
+  if(first){const j=d.rows.findIndex(r=>r.dir&&!r.out);if(j>=0)RT.i=j;}
+  drawRT();
+}
+function rtOp(op,ids,extra){return api('/api/retouch',Object.assign({name:PRJ.name,set:RT.id,op,ids},extra||{})).then(d=>{if(RT){RT.d=d;drawRT();}return d;}).catch(e=>toast(e.message,6000));}
+function drawRT(){
+  const el=$('#rt');if(!el||!RT||!RT.d)return;const d=RT.d,busy=rtBusy(),keep=el.querySelector('#rtmsg'),text=keep?keep.value:'',foc=keep&&document.activeElement===keep;
+  const rows=d.rows,p=rows[RT.i],dir=d.dirs.find(x=>x.id===p.dir),ver=p.dir&&p.v[p.dir],miss=rows.filter(r=>!r.dir&&r.state!=='done').length,nOut=rows.filter(r=>r.out&&r.out.same).length,nEd=rows.filter(r=>r.dir).length;
+  const wait=s=>`<div class="rtwait"><div class="spin"></div><div id="rtstep">${esc(s||'🪄 …')}</div><div class="sub">可以先关掉去做别的，修好了会通知你。</div></div>`;
+  el.innerHTML=`<div class="rtbox">
+   <div class="bar-row"><b>🪄 自动修图</b><span class="sub">${esc(d.title)}</span><span class="sub" style="margin-left:auto">${nEd?`已采用 ${nOut} / ${nEd}`:''}</span><button id="rtx">关闭</button></div>
+   <div class="rtmain">
+    <div class="rtleft">
+     <div class="rtview">${ver?`<img id="rtbig" src="${RT.raw?pthumb(p,'preview'):rtUrl(p,p.dir)}" title="按住 E 或按住鼠标：看原片 · 右键：更多">`
+        :p.state==='done'?`<img src="${pthumb(p,'preview')}"><span class="rtlab">这张你已经自己修完了，没有动它</span>`:`<img src="${pthumb(p,'preview')}"><span class="rtlab">还没有自动修</span>`}
+       ${ver&&RT.raw?'<span class="rtlab">原片</span>':''}${busy&&(busy.mode==='retouch'||ver)?wait(busy.step):''}</div>
+     <div class="rtstrip">${rows.map((r,k)=>`<button data-k="${k}" class="${k===RT.i?'on':''}" title="${esc(r.stem)}"><img src="${r.dir?rtUrl(r,r.dir):pthumb(r)}">${r.out&&r.out.same?'<span class="ok">✓</span>':r.state==='done'&&!r.dir?'<span class="ok">已修完</span>':''}</button>`).join('')}</div>
+     <div class="sub rtkeys">A / D 换照片 · W / S 换方向 · 按住 E 看原片 · Esc 关闭</div>
+    </div>
+    <div class="rtside">
+     ${!d.dirs.length?`<div class="sub">AI 会先看这组照片想说什么，给整组出 3 个不同的方向，修好后在这里直接看。RAW 在你的 Mac 上处理，原片不会改动。</div>
+        <button id="rtgo" class="primary" ${busy?'disabled':''}>🪄 开始自动修图</button>`:`
+     ${d.remark?`<div class="rtremark">💡 ${esc(d.remark)}</div>`:''}
+     <div class="rtdirs">${d.dirs.map(x=>`<button data-dir="${x.id}" class="${x.id===p.dir?'on':''}" ${p.v[x.id]?'':'disabled'}>${p.v[x.id]?`<img loading="lazy" src="${rtUrl(p,x.id)}">`:''}<span><b>${esc(x.name)}</b><br><span class="sub">${esc(x.idea)}</span></span></button>`).join('')}</div>
+     <div class="bar-row">${ver&&nEd>1?`<button id="rtall" title="Every photo of the set takes this direction">整组都用「${esc(dir?dir.name:'')}」</button>`:''}<button id="rtmore" ${busy?'disabled':''} title="Keeps these; costs about the same as the first time">＋ 再想 3 个方向</button>
+       ${miss?`<button id="rtmiss" ${busy?'disabled':''}>🪄 修新加的 ${miss} 张</button>`:''}</div>
+     ${ver?`${ver.note?`<div class="rtnote">${esc(ver.note)}</div>`:''}
+     <div class="rtchat">${p.chat.map(m=>`<div class="msg ${m.role}">${m.dir!==p.dir?`<span class="sub">[${esc((d.dirs.find(x=>x.id===m.dir)||{}).name||m.dir)}] </span>`:''}${esc(m.text)}${m.cost?`<span class="sub"> · $${m.cost.toFixed(3)}</span>`:''}</div>`).join('')||'<div class="sub">哪里不满意，直接说。比如：「天空太亮」「人再亮一点」「不要这么黄」「再往左裁一点」「改成黑白」。</div>'}</div>
+     <textarea id="rtmsg" rows="2" placeholder="说说怎么改…（⌘+Enter 发送）"></textarea>
+     <div class="bar-row"><button id="rtsend" class="primary" ${busy?'disabled':''}>发送</button>
+       ${nEd>1?`<label class="sub"><input type="checkbox" id="rtwhole" ${RT.whole?'checked':''}> 整组一起改</label>`:''}
+       ${ver.undo?`<button id="rtundo" style="margin-left:auto">↶ 退回上一版</button>`:''}</div>
+     <div class="rtdone"><button id="rtok" class="primary" ${p.out&&p.out.same?'disabled':''}>${p.out&&p.out.same?'✓ 已采用':p.out?'✓ 改用这一版':'✓ 采用这张'}</button>
+       ${nEd>1&&nOut<nEd?`<button id="rtokall">✓ 整组采用 (${nEd-nOut})</button>`:''}
+       <button id="rtpx" title="Writes a 16-bit TIFF into 02_Working/PImages and opens it">在 Pixelmator 里接着改</button>
+       ${p.out?`<button id="rtno" title="${esc(p.out.path)}">撤销采用</button>`:''}</div>
+     <div class="sub">${p.out?`成片：${esc(p.out.path)}${p.out.same?'':' – 还是之前那一版'}`:'采用 = 全分辨率成片存到 03_Export/Web，这张变成「已修完」。不会覆盖你自己的文件。'}</div>`
+       :p.state==='done'?'<div class="sub">这张已经有你自己的成片，自动修图跳过了它。</div>':''}`}
+    </div></div></div>`;
+  const q=s=>el.querySelector(s),ids=rows.filter(r=>r.dir).map(r=>r.id);
+  q('#rtx').onclick=closeRT;
+  el.querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>{RT.i=+b.dataset.k;RT.raw=false;drawRT();});
+  el.querySelectorAll('[data-dir]').forEach(b=>b.onclick=()=>rtDir(b.dataset.dir));
+  if(q('#rtgo'))q('#rtgo').onclick=()=>startRetouch(RT.id);
+  if(q('#rtmore'))q('#rtmore').onclick=()=>{if(confirm('让 AI 再给这组想 3 个新方向吗？现在这些会保留。'))startRetouch(RT.id,true);};
+  if(q('#rtmiss'))q('#rtmiss').onclick=()=>startRetouch(RT.id);
+  if(q('#rtall'))q('#rtall').onclick=()=>rtOp('dir',ids.filter(i=>rows.find(r=>r.id===i).v[p.dir]),{dir:p.dir}).then(d2=>d2&&toast('整组都换成这个方向了'));
+  if(q('#rtundo'))q('#rtundo').onclick=()=>rtOp('undo',[p.id]);
+  const big=q('#rtbig');if(big){big.onmousedown=e=>{if(e.button===0){e.preventDefault();rtRaw(true);}};
+    big.oncontextmenu=e=>photoMenu(e,{id:p.id,shoot:p.shoot,stem:p.stem},RT.id,{close:closeRT,removed:loadRT});}
+  const msg=q('#rtmsg');if(msg){msg.value=text;if(foc){msg.focus();msg.setSelectionRange(text.length,text.length);}
+    const send=()=>{const m=msg.value.trim();if(!m||rtBusy())return;
+      api('/api/ai-retouch-chat',{name:PRJ.name,set:RT.id,photo:p.id,message:m,whole:RT.whole}).then(a=>{msg.value='';watchJob(a);aiPoll();drawRT();}).catch(e=>toast(e.message,5000));};
+    q('#rtsend').onclick=send;msg.onkeydown=e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();send();}};
+    const ch=q('.rtchat');ch.scrollTop=ch.scrollHeight;}
+  if(q('#rtwhole'))q('#rtwhole').onchange=e=>{RT.whole=e.target.checked;};
+  const accept=(list,b)=>{el.querySelectorAll('.rtdone button').forEach(x=>x.disabled=true);b.textContent=`正在输出全分辨率 ${list.length} 张…`;
+    rtOp('accept',list).then(d2=>{if(!d2){if(RT)drawRT();return;}toast(`✓ ${list.length} 张存到 03_Export/Web`,4000);refreshEdits(true);
+      if(RT&&list.length===1){const n=RT.d.rows.findIndex(r=>r.dir&&!r.out);if(n>=0){RT.i=n;drawRT();}}});};
+  if(q('#rtok'))q('#rtok').onclick=e=>accept([p.id],e.target);
+  if(q('#rtokall'))q('#rtokall').onclick=e=>accept(rows.filter(r=>r.dir&&!(r.out&&r.out.same)).map(r=>r.id),e.target);
+  if(q('#rtno'))q('#rtno').onclick=()=>rtOp('unaccept',[p.id]).then(d2=>{if(d2){toast('已撤销，成片移出了 03_Export');refreshEdits(true);}});
+  if(q('#rtpx'))q('#rtpx').onclick=e=>{e.target.disabled=true;e.target.textContent='正在输出 16-bit TIFF…';rtOp('pixelmator',[p.id]).then(d2=>{if(d2)toast(`已在 Pixelmator 打开 · ${d2.file}（${d2.mb} MB）`,6000);else if(RT)drawRT();});};
+}
+function rtDir(L){const p=RT.d.rows[RT.i];if(!p.v[L]||L===p.dir)return;p.dir=L;if(p.out)p.out.same=false;drawRT();rtOp('dir',[p.id],{dir:L});}
+function rtRaw(on){if(!RT||RT.raw===on||!$('#rtbig'))return;RT.raw=on;const p=RT.d.rows[RT.i];$('#rtbig').src=on?pthumb(p,'preview'):rtUrl(p,p.dir);
+  let l=$('#rt .rtview .rtlab');if(on&&!l){l=document.createElement('span');l.className='rtlab';l.textContent='原片';$('#rt .rtview').appendChild(l);}else if(!on&&l)l.remove();}
+window.addEventListener('mouseup',()=>rtRaw(false));
+window.addEventListener('blur',()=>rtRaw(false));
+window.addEventListener('keyup',e=>{if(e.key.toLowerCase()==='e')rtRaw(false);});
+window.addEventListener('keydown',e=>{
+  if(!RT||!RT.d||!shown('#rt')||e.metaKey||e.ctrlKey||e.altKey||['#pm','#lb','#pk'].some(shown)||/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement||{}).tagName))return;
+  const k=e.key.toLowerCase(),n=RT.d.rows.length,p=RT.d.rows[RT.i];
+  if(k==='a'||k==='d'||k==='arrowleft'||k==='arrowright'){RT.i=(RT.i+(k==='a'||k==='arrowleft'?-1:1)+n)%n;RT.raw=false;drawRT();}
+  else if((k==='w'||k==='s')&&p.dir){const L=RT.d.dirs.map(x=>x.id).filter(x=>p.v[x]),i=L.indexOf(p.dir)+(k==='s'?1:-1);if(i>=0&&i<L.length)rtDir(L[i]);}
+  else if(k==='e'){if(!e.repeat)rtRaw(true);}
+  else return;
+  e.preventDefault();e.stopImmediatePropagation();},true);
 function pickPost(P,pid){
   if(!P.posted.length){postPhotos(P.name,[pid],()=>openProject(P.name));return;}
   const list=P.posted.slice(0,15).map((x,i)=>`${i+1}. ${x.title||x.url||'(untitled)'} (${new Date(x.time*1000).toLocaleDateString()})`).join('\n');
@@ -5989,7 +6691,7 @@ function sug(s,kind){
     ?`<button class="queue primary">✅ 满意 · 待修图发布</button>${has?'<button class="copy">Copy text</button>':''}<button class="trash" title="Move to the bin – you can restore it later">🗑 移到回收站</button>`
     :kind==='ready'
     ?`<button class="vers primary">🛠 版本与导出</button>${capBtns}<button class="post">Mark as posted</button><button class="toqueued" title="Back to 待修图发布">↩︎ 待修图</button>`
-    :`${(()=>{const st=Object.values(s.edit_state||{}),n=st.filter(x=>x==='done').length;return st.length?`<button class="toready${n===st.length?' primary':''}" title="${n}/${st.length} edited">🖼 进入成图 · ${n}/${st.length}</button>`:'';})()}${capBtns}<button class="post">Mark as posted</button>${s.source==='author'?'':'<button class="unqueue" title="Shuffle sets go back to 🎲; AI sets go back to 🧠 AI 推荐">Move out</button>'}<button class="trash" title="Move to the bin – you can restore it later">🗑</button>`;
+    :`${s.rt&&s.rt.n?`<button class="retouch primary" title="Preview, change by chat, accept">🪄 看自动修图 · 已采用 ${s.rt.ok}/${s.rt.n}</button>`:'<button class="retouch primary" title="AI edits the photos of this set that aren’t finished yet; you preview and decide">🪄 自动修图</button>'}${(()=>{const st=Object.values(s.edit_state||{}),n=st.filter(x=>x==='done').length;return st.length?`<button class="toready${n===st.length?' primary':''}" title="${n}/${st.length} edited">🖼 进入成图 · ${n}/${st.length}</button>`:'';})()}${capBtns}<button class="post">Mark as posted</button>${s.source==='author'?'':'<button class="unqueue" title="Shuffle sets go back to 🎲; AI sets go back to 🧠 AI 推荐">Move out</button>'}<button class="trash" title="Move to the bin – you can restore it later">🗑</button>`;
   const edit=kind==='trash'?'':AUTHOR?'<button class="addp primary" title="Pick the other photos yourself">➕ 挑照片</button><button class="aifill" title="Tell AI what you want to say; it suggests photos that fit (a few cents)">🧠 帮我找几张</button>':`<button class="fill" title="Keep your photos and fill the set back up with matching ones (free). Again = new picks.">🔁 补全</button><button class="addp" title="Pick photos to add (free)">➕ 加照片</button><button class="aifill" title="Tell AI your idea; it looks at your photos and fills the set (a few cents)">🧠 AI 补全</button>`;
   return `<div class="sug${kind==='roll'?' roll':''}" data-id="${s.id}" data-kind="${kind}">
    <div class="simgs">${s.photos.map((p,i)=>`<figure draggable="${kind==='trash'?'false':'true'}" data-pid="${esc(p.id)}"><div class="fw"><img draggable="false" loading="lazy" data-sh="${esc(p.shoot)}" data-st="${esc(p.stem)}" data-id="${esc(p.id)}" src="${pthumb(p,'preview')}" title="Click: view this set large · Right-click: more"><button class="rm" data-rm="${esc(p.id)}" title="Remove from this set">✕</button>${mixed&&(p.o==='h'||p.o==='v')?`<span class="ori">${p.o==='h'?'横':'竖'}</span>`:''}${s.edit_state&&s.edit_state[p.id]?`<span class="est ${STATE_LBL[s.edit_state[p.id]][1]}">${STATE_LBL[s.edit_state[p.id]][0]}</span>`:''}${p.auto?`<button class="pin" data-pin="${esc(p.id)}" title="Added by 补全 – click to keep it when you 补全 again">补 · 📌 keep</button>`:''}</div><figcaption><b>${i+1}</b> ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${p.picked?' · <span style="color:var(--pick)">picked</span>':''}${AUTHOR||p.score==null?'':` · ${p.score}/10${p.role?' · '+esc(p.role):''}`}</span>${p.subject&&kind==='roll'?`<div>${esc(p.subject)}</div>`:''}${kind==='roll'?tagline(p):''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</figcaption></figure>`).join('')}</div>
