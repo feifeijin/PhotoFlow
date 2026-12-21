@@ -957,9 +957,9 @@ def detect_apps():
     return found
 
 
-def photo_files(shoot, stem):
+def photo_files(shoot, stem, ctx=None):
     """Where this photo lives at each stage: import original, working copy, newest edited file."""
-    ctx = scan()
+    ctx = ctx or scan()
     k = key_of(stem)
     imgs = ctx["imports"][shoot]
     files = imgs.get(stem) or next((v for kk, v in imgs.items() if nfc(kk) == nfc(stem)), [])
@@ -1008,6 +1008,37 @@ def open_photo(shoot, stem, app, which):
     if sys.platform == "darwin":
         subprocess.Popen(cmd)
     return {"ok": True, "path": os.path.relpath(path, ROOT)}
+
+
+def open_photos(photos, app):
+    """Several photos at once, in one go so the editor gets them together. Same choice as open_photo("auto"):
+    the Working copy, or the original while there is none. Only opens files, never changes them."""
+    if app not in ("finder", "default") and app not in [a["path"] for a in detect_apps()]:
+        raise KeyError("App not found")
+    ctx, names, paths, work, missing = scan(), {}, [], 0, []
+    for p in photos[:500]:
+        shoot, stem = p.get("shoot", ""), p.get("stem", "")
+        if shoot not in names:
+            names[shoot] = resolve_shoot(shoot)
+        sh = names[shoot]
+        if stem in ctx["videos"].get(sh, {}):
+            path = video_path(sh, stem)
+        else:
+            f = photo_files(sh, stem, ctx)
+            path = f["working"] or f["import"]
+            work += bool(f["working"])
+        if not path:
+            missing.append(stem)
+        elif path not in paths:
+            paths.append(path)
+    if not paths:
+        raise KeyError("Files not found")
+    cmd = ["open", "-R"] if app == "finder" else ["open"] if app == "default" else ["open", "-a", app]
+    if sys.platform == "darwin":
+        r = subprocess.run(cmd + paths, capture_output=True, text=True, timeout=120)
+        if r.returncode:
+            raise RuntimeError(r.stderr.strip()[:300] or "Could not open the photos")
+    return {"ok": True, "n": len(paths), "working": work, "missing": missing}
 
 
 def reveal(shoot, which):
@@ -5172,6 +5203,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(start_copy(shoot))
             elif u == "/api/open":
                 self.json(open_photo(shoot, body.get("stem", ""), body.get("app", "default"), body.get("which", "auto")))
+            elif u == "/api/open-many":
+                self.json(open_photos(body.get("photos") or [], body.get("app", "default")))
             elif u == "/api/reveal":
                 self.json(reveal(shoot, body.get("which", "import")))
             else:
@@ -5264,6 +5297,10 @@ h1{font-size:21px;margin:0;letter-spacing:-.01em}
 .th.rejected{border-color:var(--rej)}
 .th.rejected img{opacity:.28}
 .th.cur{outline:2px solid #fff;outline-offset:1px}
+.th.sel::after,.phit.sel::after{content:'✓';position:absolute;inset:0;border:3px solid #3478f6;border-radius:4px;background:rgba(52,120,246,.24);color:#fff;font-size:12px;font-weight:700;line-height:18px;text-align:right;padding:2px 6px;pointer-events:none;text-shadow:0 0 4px #000}
+.phit.sel::after{text-align:left}
+#mq{position:fixed;z-index:21;border:1px solid #7fb0ff;background:rgba(52,120,246,.18);pointer-events:none;display:none}
+#shsel{width:max-content;max-width:96vw;box-sizing:border-box;position:fixed;left:50%;transform:translateX(-50%);z-index:19;display:none;gap:8px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px;box-shadow:0 8px 30px rgba(0,0,0,.5);white-space:nowrap}
 .th .nm{position:absolute;right:3px;bottom:3px;font-size:10px;color:#ddd;background:rgba(0,0,0,.55);padding:0 4px;border-radius:3px;display:none}
 #thumbs.grid .th .nm{display:block}
 .badges{position:absolute;left:3px;top:3px;display:flex;gap:2px}
@@ -5465,8 +5502,7 @@ span.st-raw,span.st-editing,span.st-done{padding:0 5px;border-radius:3px;font-si
 .phtags .dn{background:#5ab0ff;color:#001}
 .phtags .ed{background:var(--edit);color:#000}
 .phit .stk{position:absolute;right:4px;top:4px;font-size:11px;font-weight:700;padding:1px 6px;border-radius:4px;background:rgba(0,0,0,.75);color:#fff}
-.phit.sel{outline:3px solid var(--pick);outline-offset:-3px}
-#phsel{position:fixed;left:50%;transform:translateX(-50%);bottom:18px;z-index:22;display:none;gap:10px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px;box-shadow:0 8px 30px rgba(0,0,0,.5)}
+#phsel{white-space:nowrap;width:max-content;max-width:96vw;box-sizing:border-box;position:fixed;left:50%;transform:translateX(-50%);bottom:18px;z-index:22;display:none;gap:10px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px;box-shadow:0 8px 30px rgba(0,0,0,.5)}
 #pk .stkbox{width:min(1200px,96vw);max-height:92vh}
 .stkgrid{overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px}
 .stkit{border:2px solid transparent;border-radius:8px;padding:4px}
@@ -6503,7 +6539,7 @@ window.addEventListener('keydown',e=>{if(e.key!=='Escape')return;
   else return;
   e.preventDefault();e.stopImmediatePropagation();},true);
 /* ------------------------------------------------ 📷 全部照片: browse every photo of the project (⧉ similar photos stacked) */
-let PH=null,PHF='all',PHQ='',PHD='',PHT=null,PHSEL=new Set();
+let PH=null,PHF='all',PHQ='',PHD='',PHT=null,PHSEL=new Set(),PHANCHOR=null;
 let PHSTACK=(()=>{try{return localStorage.getItem('pf_phstack')!=='0';}catch(e){return true;}})();
 const PHFILTERS=[['all','全部'],['picked','Pick 过'],['plain','未标记'],['done','已修完'],['inset','在待修图 / 成图里'],['posted','已发布'],['rejected','Rejected']];
 function phMatch(p,f){return f==='all'?!p.rejected:f==='picked'?p.picked:f==='plain'?!p.picked&&!p.rejected:f==='done'?p.state==='done'
@@ -6579,18 +6615,40 @@ function drawPhotos(withBar){
     <div class="phgrid">${g.items.map(t=>`<div class="phit${sel(t)?' sel':''}" data-i="${t.i}" title="${esc(t.p.stem)}${t.p.subject?' · '+esc(t.p.subject):''}${t.n>1?` · ⧉ ${t.n} 张相似照片 – 点开选代表`:''}"><img loading="lazy" src="${pthumb(t.p)}">${t.n>1?`<span class="stk">⧉ ${t.n}</span>`:''}<div class="phtags">${tags(t.p)}</div></div>`).join('')}</div>`).join('')
     ||'<div class="sub" style="padding:10px 0">No photos match.</div>';
   const flat=tiles.map(t=>t.p);
-  box.onclick=e=>{const it=e.target.closest('.phit');if(!it)return;const t=tiles[+it.dataset.i];
-    if(e.metaKey||e.ctrlKey||e.shiftKey){  // ⌘ / Ctrl / Shift-click: choose photos to merge into one stack
-      const ids=t.stack?PH.photos.filter(x=>x.stack===t.stack).map(x=>x.id):[t.p.id],on=sel(t);ids.forEach(id=>on?PHSEL.delete(id):PHSEL.add(id));
-      it.classList.toggle('sel',!on);phSelBar();return;}
+  /* choose several: ⇧-drag, ⇧-click (range), ⌘-click. A stack counts as a whole for ⧉ 合并; opening takes the photo you see */
+  const idsOf=t=>t.stack?PH.photos.filter(x=>x.stack===t.stack).map(x=>x.id):[t.p.id],paint=()=>{box.querySelectorAll('.phit').forEach(el=>el.classList.toggle('sel',sel(tiles[+el.dataset.i])));phSelBar();};
+  box._mq={start:()=>{box._base=new Set(PHSEL);},hits:els=>{PHSEL=new Set(box._base);els.forEach(el=>idsOf(tiles[+el.dataset.i]).forEach(id=>PHSEL.add(id)));paint();}};
+  if(!box._mqOn){box._mqOn=true;bindMarquee(box,{scroller:()=>app.querySelector('.dash'),axis:()=>'y',item:'.phit',start:()=>box._mq.start(),hits:x=>box._mq.hits(x)});}
+  box.onclick=e=>{if(MQCLICK)return;const it=e.target.closest('.phit');if(!it)return;const i=+it.dataset.i,t=tiles[i];
+    if(e.shiftKey){const a=PHSEL.size?tiles.findIndex(x=>x.p.id===PHANCHOR):-1,b=a<0?i:a;
+      for(let j=Math.min(b,i);j<=Math.max(b,i);j++)idsOf(tiles[j]).forEach(id=>PHSEL.add(id));if(a<0)PHANCHOR=t.p.id;paint();return;}
+    if(e.metaKey||e.ctrlKey){const on=sel(t);idsOf(t).forEach(id=>on?PHSEL.delete(id):PHSEL.add(id));PHANCHOR=t.p.id;paint();return;}
     if(t.n>1)openStack(t.p.id);else lightbox(flat,+it.dataset.i,null);};
-  box.oncontextmenu=e=>{const it=e.target.closest('.phit');if(it)photoMenu(e,tiles[+it.dataset.i].p,null);};
+  box.oncontextmenu=e=>{const it=e.target.closest('.phit');if(!it)return;const t=tiles[+it.dataset.i];
+    if(sel(t)&&phChosen().length>1)phSelMenu(e);else photoMenu(e,t.p,null);};
   phSelBar();
 }
-function phSelBar(){
+function phChosen(){  // the photos you see as chosen: one per stack – the one shown on its tile
+  const by=new Map(),rank=p=>(phMatch(p,PHF)?2:0)+(p.rep?1:0);
+  PH.photos.forEach(p=>{if(!PHSEL.has(p.id))return;const k=PHSTACK&&p.stack&&p.n>1?p.stack:p.id,c=by.get(k);if(!c||rank(p)>rank(c))by.set(k,p);});
+  return [...by.values()];}
+async function phSelMenu(e){
+  e.preventDefault();const ps=phChosen(),list=await apps(false),def=lastApp(list,false);
+  pmenu(e,`已选 ${ps.length} 张`,[...(def?[def,...list.filter(a=>a!==def)]:list).map(a=>[`Open ${ps.length} in ${a.name}`,()=>openMany(ps,a)]),
+    ...(list.length?[]:[[`Open ${ps.length} with default app`,()=>openMany(ps,'default')]]),
+    [`Show ${ps.length} in Finder`,()=>openMany(ps,'finder')],null,['取消选择',()=>{PHSEL.clear();drawPhotos(false);}]]);
+}
+document.addEventListener('keydown',e=>{  // ⌘A: everything shown now
+  if(view!=='project'||PTAB!=='photos'||!PH||!e.metaKey||e.shiftKey||e.altKey||e.ctrlKey||e.key.toLowerCase()!=='a')return;
+  if(/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement||{}).tagName)||['#lb','#pk','#ver','#crp','#pm','#rt'].some(shown))return;
+  e.preventDefault();phTiles(phList()).forEach(t=>(t.stack?PH.photos.filter(x=>x.stack===t.stack):[t.p]).forEach(p=>PHSEL.add(p.id)));drawPhotos(false);
+});
+async function phSelBar(){
   let el=$('#phsel');if(!el){el=document.createElement('div');el.id='phsel';document.body.appendChild(el);}
-  const n=PHSEL.size;el.style.display=n&&view==='project'&&PTAB==='photos'?'flex':'none';if(!n)return;
-  el.innerHTML=`<span>已选 ${n} 张</span><button class="primary" id="phmerge" ${n<2?'disabled':''}>⧉ 合并成一摞</button><button id="phclr">取消</button><span class="sub">⌘-click 选照片 · Esc 取消</span>`;
+  const n=PHSEL.size,on=()=>PHSEL.size&&view==='project'&&PTAB==='photos';if(!on()){el.style.display='none';return;}
+  const def=lastApp(await apps(false),false);if(!on()||PHSEL.size!==n)return;el.style.display='flex';const ps=phChosen();
+  el.innerHTML=`<span>已选 ${ps.length} 张${n>ps.length?` <span class="sub">（含叠起的共 ${n} 张）</span>`:''}</span>${def?`<button class="primary" id="phopen">在 ${esc(def.name)} 打开 ${ps.length} 张</button>`:''}<button id="phmerge" ${n<2?'disabled':''}>⧉ 合并成一摞</button><button id="phclr">取消</button><span class="sub">⇧ 拖动 / ⌘ 点选 · 右键更多</span>`;
+  if(def)el.querySelector('#phopen').onclick=()=>openMany(phChosen(),def);
   el.querySelector('#phclr').onclick=()=>{PHSEL.clear();drawPhotos(false);};
   el.querySelector('#phmerge').onclick=()=>api('/api/stack',{name:PRJ.name,op:'merge',ids:[...PHSEL]}).then(d=>{PH.photos=d.photos;PHSEL.clear();
     drawPhotos(true);toast('⧉ 合并成一摞了 – 点开可以选代表');}).catch(e=>toast(e.message));
@@ -6773,13 +6831,73 @@ function row(s){
   </div>`;
 }
 
+/* ------------------------------------------------ choose several photos: ⇧-drag a box over them (works while scrolling) */
+let MQ=null,MQCLICK=false;  // MQCLICK: this click only ends a drag
+function bindMarquee(box,o){  // o: {scroller(), axis(), item, start(), hits([elements])}
+  box.addEventListener('mousedown',e=>{if(e.button!==0||!e.shiftKey)return;e.preventDefault();
+    const sc=o.scroller();MQ={o,box,sc,ax:o.axis(),x0:e.clientX+sc.scrollLeft,y0:e.clientY+sc.scrollTop,x:e.clientX,y:e.clientY,on:false};});}
+function mqApply(){
+  const m=MQ,ax=m.x0-m.sc.scrollLeft,ay=m.y0-m.sc.scrollTop,l=Math.min(ax,m.x),r=Math.max(ax,m.x),t=Math.min(ay,m.y),b=Math.max(ay,m.y);
+  let q=$('#mq');if(!q){q=document.createElement('div');q.id='mq';document.body.appendChild(q);}
+  const c=m.sc.getBoundingClientRect(),L=Math.max(l,c.left),T=Math.max(t,c.top);
+  q.style.cssText=`display:block;left:${L}px;top:${T}px;width:${Math.max(0,Math.min(r,c.right)-L)}px;height:${Math.max(0,Math.min(b,c.bottom)-T)}px`;
+  m.o.hits([...m.box.querySelectorAll(m.o.item)].filter(el=>{const k=el.getBoundingClientRect();return k.left<r&&k.right>l&&k.top<b&&k.bottom>t;}));
+}
+function mqScroll(){  // near the edge: keep scrolling
+  if(!MQ||!MQ.on)return;const m=MQ,c=m.sc.getBoundingClientRect(),v=m.ax==='x'?m.x:m.y,lo=m.ax==='x'?c.left:c.top,hi=m.ax==='x'?c.right:c.bottom;
+  const d=v<lo+40?-Math.min(22,(lo+40-v)/2):v>hi-40?Math.min(22,(v-hi+40)/2):0;
+  if(d){if(m.ax==='x')m.sc.scrollLeft+=d;else m.sc.scrollTop+=d;mqApply();}
+  requestAnimationFrame(mqScroll);}
+function mqEnd(){if(!MQ)return;MQCLICK=MQ.on;MQ=null;const q=$('#mq');if(q)q.style.display='none';}
+window.addEventListener('mousedown',()=>{MQCLICK=false;},true);
+window.addEventListener('mousemove',e=>{if(!MQ)return;if(!(e.buttons&1)){mqEnd();return;}
+  MQ.x=e.clientX;MQ.y=e.clientY;
+  if(!MQ.on){if(Math.abs(MQ.x+MQ.sc.scrollLeft-MQ.x0)+Math.abs(MQ.y+MQ.sc.scrollTop-MQ.y0)<5)return;MQ.on=true;MQ.o.start();requestAnimationFrame(mqScroll);}
+  mqApply();});
+window.addEventListener('mouseup',mqEnd);
+/* open several photos in one app, all in one go */
+async function openMany(ps,app,video){
+  if(!ps.length)return;const name=app.name||(app==='finder'?'Finder':'the default app');
+  if(app!=='finder'&&ps.length>20&&!confirm(`Open ${ps.length} photos at once in ${name}? RAW files are big, this can take a while.`))return;
+  toast(`Opening ${ps.length} in ${name}…`,8000);
+  try{const r=await api('/api/open-many',{photos:ps.map(p=>({shoot:p.shoot,stem:p.stem})),app:app.path||app});
+    if(app.path){try{localStorage.setItem(appKey(!!video),app.path);}catch(e){}}
+    toast(app==='finder'?`${r.n} selected in Finder`:`${r.n} opened in ${name}`+(r.missing.length?` · ${r.missing.length} not found`:''),3500);
+  }catch(e){toast(e.message,5000);}
+}
+
 /* ------------------------------------------------ shoot / culling */
 let S=null,vis=[],cur=0,prevCur=-1,mode='loupe',filt='all',auto=true,shownStem=null;
 const P=()=>S&&vis.length?S.photos[vis[cur]]:null;
+/* several photos chosen: ⇧-drag, ⇧-click (range), ⌘-click, ⌘A. Right-click / the bar act on all of them; in the grid the keys do too */
+let SEL=new Set(),selAnchor=null;
+const selPhotos=()=>vis.map(i=>S.photos[i]).filter(p=>SEL.has(p.stem));
+const selKeys=()=>mode==='grid'&&SEL.size>0;
+function paintSel(){const t=$('#thumbs');if(!t)return;[...t.children].forEach((el,pos)=>{const i=vis[pos];if(i!==undefined)el.classList.toggle('sel',SEL.has(S.photos[i].stem));});selBar();}
+function selVerbs(ps){const m=ps.filter(p=>!p.in_working),all=k=>m.length>0&&m.every(p=>p[k]);return {pick:all('picked')?'Unpick':'Pick',reject:all('rejected')?'Unreject':'Reject'};}  // like F / X on one photo: a second press takes it back
+function clearSel(){if(!SEL.size)return;SEL.clear();selAnchor=null;paintSel();}
+function selApps(ps){const ph=ps.filter(p=>!p.video);return {what:ph.length?ph:ps,video:!ph.length};}  // photos go to photo apps; videos only when nothing else is chosen
+async function selBar(){
+  const b=$('#shsel');if(!b)return;const n=SEL.size;if(!n){b.style.display='none';return;}
+  const {what,video}=selApps(selPhotos()),def=lastApp(await apps(video),video);if(!SEL.size||SEL.size!==n||!$('#shsel'))return;
+  const k=x=>mode==='grid'?` <kbd>${x}</kbd>`:'';
+  b.innerHTML=`<b>${n} selected</b>${def?`<button class="primary" data-a="open">Open ${what.length} in ${esc(def.name)}${k('Tab')}</button>`:''}<button data-a="pick">${selVerbs(selPhotos()).pick}${k('F')}</button><button data-a="reject">${selVerbs(selPhotos()).reject}${k('X')}</button><button data-a="none">Cancel <kbd>Esc</kbd></button>`;
+  b.onclick=e=>{const x=e.target.closest('[data-a]');if(!x)return;x.blur();const a=x.dataset.a;if(a==='open')openSel();else if(a==='none')clearSel();else markMany(a);};
+  const r=$('#thumbs').getBoundingClientRect();b.style.display='flex';b.style.bottom=Math.max(12,innerHeight-(mode==='grid'?r.bottom-12:r.top-44))+'px';
+}
+async function openSel(app){const {what,video}=selApps(selPhotos());openMany(what.map(p=>({shoot:S.name,stem:p.stem})),app||lastApp(await apps(video),video)||'default',video);}
+function markMany(action){
+  const all=selPhotos(),ps=all.filter(p=>!p.in_working),skip=all.length-ps.length;
+  if(!ps.length){toast('Already copied to Working — remove them there in Finder if you changed your mind.');return;}
+  if(action==='pick'&&ps.every(p=>p.picked)||action==='reject'&&ps.every(p=>p.rejected))action='clear';
+  ps.forEach(p=>{p.picked=action==='pick';p.rejected=action==='reject';});
+  for(let i=0;i<vis.length;i++)updateThumb(i);updateHeader();show();selBar();
+  api('/api/mark',{shoot:S.name,stems:ps.map(p=>p.stem),action}).then(()=>toast(`${ps.length} ${action==='pick'?'picked':action==='reject'?'rejected':'unmarked'}${skip?` · ${skip} already in Working, left as they are`:''}`)).catch(e=>toast('Not saved: '+e.message));
+}
 const url=(stem,size)=>`/img?shoot=${encodeURIComponent(S.name)}&stem=${encodeURIComponent(stem)}&size=${size}`;
 function applyFilter(){vis=[];S.photos.forEach((p,i)=>{if(filt==='all'||(filt==='videos'&&p.video)||(filt==='picked'&&p.picked)||(filt==='unmarked'&&!p.picked&&!p.rejected)||(filt==='rejected'&&p.rejected)||(filt==='crop'&&p.boxes&&p.boxes.length)||(filt==='toedit'&&p.in_working&&!p.edited&&!p.exported))vis.push(i);});}
 async function openShoot(name,keepStem){
-  view='shoot';
+  view='shoot';if(!S||S.name!==name){SEL.clear();selAnchor=null;}
   try{S=await api('/api/shoot?name='+encodeURIComponent(name));}catch(e){toast(e.message);location.hash='#/';return;}
   applyFilter();
   if(keepStem){cur=Math.max(0,vis.findIndex(i=>S.photos[i].stem===keepStem));}
@@ -6800,11 +6918,11 @@ function renderShoot(){
     <button data-w="edited" ${S.edited_dirs.length?'':'disabled'}>Edited</button>
     <button id="doneBtn"></button>
    </div>
-   <div class="stage" id="stage"><img id="big" alt=""><video id="vid" playsinline controls preload="auto"></video><div id="ov"></div><div class="empty" id="empty"></div></div><div id="tl"></div><div id="ctx"></div><div class="modepill" id="modepill">CROP NOTE MODE — drag a box · B to exit</div>
+   <div class="stage" id="stage"><img id="big" alt=""><video id="vid" playsinline controls preload="auto"></video><div id="ov"></div><div class="empty" id="empty"></div></div><div id="tl"></div><div id="ctx"></div><div id="shsel"></div><div class="modepill" id="modepill">CROP NOTE MODE — drag a box · B to exit</div>
    <div class="hud" id="hud"></div><div class="flag" id="flag"></div>
    <div id="vsum"></div>
    <div id="thumbs" class="${mode==='grid'?'grid':'strip'}"></div>
-   <div class="keys"><span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move</span><span><kbd>Space</kbd>/<kbd>F</kbd> pick</span><span><kbd>X</kbd> reject</span><span><kbd>C</kbd> unmark</span><span><kbd>E</kbd>/<kbd>Q</kbd> zoom</span><span><kbd>Z</kbd> fit↔100%</span><span><kbd>1</kbd>–<kbd>4</kbd> fit/50/100/200%</span><span><kbd>⇧</kbd><kbd>WASD</kbd> pan</span><span><kbd>B</kbd> crop note · <kbd>V</kbd> clear</span><span><kbd>T</kbd> history</span><span><kbd>Tab</kbd> open in editor</span><span>video: <kbd>Space</kbd> play · <kbd>Q</kbd>/<kbd>E</kbd> ∓3s · <kbd>⇧</kbd><kbd>Q</kbd>/<kbd>E</kbd> frame · <kbd>1</kbd>–<kbd>4</kbd> jump</span><span><kbd>G</kbd> grid</span><span><kbd>Esc</kbd> back</span><span><kbd>R</kbd> auto: <b id="autoS"></b></span></div>
+   <div class="keys"><span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move</span><span><kbd>Space</kbd>/<kbd>F</kbd> pick</span><span><kbd>X</kbd> reject</span><span><kbd>C</kbd> unmark</span><span><kbd>E</kbd>/<kbd>Q</kbd> zoom</span><span><kbd>Z</kbd> fit↔100%</span><span><kbd>1</kbd>–<kbd>4</kbd> fit/50/100/200%</span><span><kbd>⇧</kbd><kbd>WASD</kbd> pan</span><span><kbd>B</kbd> crop note · <kbd>V</kbd> clear</span><span><kbd>T</kbd> history</span><span><kbd>Tab</kbd> open in editor</span><span>video: <kbd>Space</kbd> play · <kbd>Q</kbd>/<kbd>E</kbd> ∓3s · <kbd>⇧</kbd><kbd>Q</kbd>/<kbd>E</kbd> frame · <kbd>1</kbd>–<kbd>4</kbd> jump</span><span><kbd>G</kbd> grid</span><span><kbd>⇧</kbd> drag / <kbd>⌘</kbd> click / <kbd>⌘A</kbd> select several</span><span><kbd>Esc</kbd> back</span><span><kbd>R</kbd> auto: <b id="autoS"></b></span></div>
   </div>`;
   $('#back').onclick=()=>location.hash='#/';
   $('#filt').onclick=e=>{const b=e.target.closest('button');if(!b)return;const stem=P()&&P().stem;filt=b.dataset.f;applyFilter();cur=Math.max(0,vis.findIndex(i=>S.photos[i].stem===stem));renderShoot();};
@@ -6814,7 +6932,12 @@ function renderShoot(){
   setupZoom();setupVideo();shownStem=null;drawMode=false;drawing=null;
   buildThumbs();layoutFloat();updateHeader();show();queueVideos();
   $('#stage').oncontextmenu=e=>{if(P())showCtx(e);};
-  $('#thumbs').oncontextmenu=e=>{const th=e.target.closest('.th');if(!th)return;e.preventDefault();go(+th.dataset.pos);showCtx(e);};
+  $('#thumbs').oncontextmenu=e=>{const th=e.target.closest('.th');if(!th)return;e.preventDefault();
+    const on=SEL.has(S.photos[vis[+th.dataset.pos]].stem);if(on&&SEL.size>1){showSelCtx(e);return;}
+    if(!on)clearSel();go(+th.dataset.pos);showCtx(e);};
+  let base=null;
+  bindMarquee($('#thumbs'),{scroller:()=>$('#thumbs'),axis:()=>mode==='grid'?'y':'x',item:'.th',start:()=>{base=new Set(SEL);},
+    hits:els=>{SEL=new Set(base);els.forEach(el=>{const p=S.photos[vis[+el.dataset.pos]];if(p)SEL.add(p.stem);});paintSel();}});
 }
 function layoutFloat(){
   const st=$('#stage').getBoundingClientRect();
@@ -6822,14 +6945,19 @@ function layoutFloat(){
   $('#hud').style.display=$('#flag').style.display=mode==='grid'?'none':'';
   $('#stage').style.display=mode==='grid'?'none':'';
 }
-window.addEventListener('resize',()=>{if(view==='shoot'){layoutFloat();refit();}});
+window.addEventListener('resize',()=>{if(view==='shoot'){layoutFloat();refit();selBar();}});
 function buildThumbs(){
   const t=$('#thumbs');
   t.innerHTML=vis.map((i,pos)=>{const p=S.photos[i];
     if(p.video)return `<div class="th video" data-pos="${pos}"><div class="ph">▶</div><img loading="lazy" decoding="async" ${p.has_poster?`src="${vimg(p,'poster')}"`:'style="display:none"'}><div class="scrub"></div><div class="badges"></div><span class="dur">▶ ${fmtDur(p.meta.dur)}</span><div class="nm">${esc(p.stem)}</div></div>`;
     return `<div class="th" data-pos="${pos}"><img loading="lazy" decoding="async" src="${url(p.stem,'thumb')}"><div class="badges"></div><div class="nm">${esc(p.stem)}</div></div>`;}).join('');
+  {const seen=new Set(vis.map(i=>S.photos[i].stem));SEL=new Set([...SEL].filter(x=>seen.has(x)));selAnchor=null;}  // only what you can see stays chosen
   for(let pos=0;pos<vis.length;pos++)updateThumb(pos);
-  t.onclick=e=>{const th=e.target.closest('.th');if(!th)return;go(+th.dataset.pos);};
+  t.onclick=e=>{if(MQCLICK)return;const th=e.target.closest('.th');if(!th){if(!e.shiftKey&&!e.metaKey)clearSel();return;}
+    const pos=+th.dataset.pos,st=x=>S.photos[vis[x]].stem;
+    if(e.shiftKey){const a=SEL.size&&selAnchor!=null?selAnchor:cur;for(let i=Math.min(a,pos);i<=Math.max(a,pos);i++)SEL.add(st(i));selAnchor=a;paintSel();return;}
+    if(e.metaKey){SEL.has(st(pos))?SEL.delete(st(pos)):SEL.add(st(pos));selAnchor=pos;paintSel();return;}
+    clearSel();go(pos);};
   /* hover-scrub: move the mouse across a video thumbnail to skim its 8 summary frames */
   let scrubEl=null;const unscrub=()=>{if(scrubEl){scrubEl.style.display='none';scrubEl=null;}};
   t.onmousemove=e=>{const th=e.target.closest('.th.video');if(!th){unscrub();return;}
@@ -6838,8 +6966,8 @@ function buildThumbs(){
     const r=th.getBoundingClientRect(),i=Math.max(0,Math.min(7,Math.floor((e.clientX-r.left)/r.width*8)));
     sc.style.backgroundImage=`url("${vimg(p,'strip')}")`;sc.style.backgroundPosition=`${i/7*100}% 0`;sc.style.display='block';};
   t.onmouseleave=unscrub;
-  t.ondblclick=e=>{if(mode==='grid'&&e.target.closest('.th'))setMode('loupe');};
-  prevCur=-1;
+  t.ondblclick=e=>{if(mode==='grid'&&!e.shiftKey&&!e.metaKey&&e.target.closest('.th'))setMode('loupe');};
+  prevCur=-1;selBar();
 }
 function badges(p){let b='';
   const x=n=>n>1?' ×'+n:'';
@@ -6851,7 +6979,7 @@ function badges(p){let b='';
   if(p.rejected)b+='<span class="b-rej">✕</span>';
   if(p.boxes&&p.boxes.length)b+='<span class="b-crop">CROP</span>';return b;}
 function updateThumb(pos){const el=$('#thumbs').children[pos];if(!el)return;const p=S.photos[vis[pos]];
-  el.className='th'+(p.video?' video':'')+(pos===cur?' cur':'')+(p.picked?' picked':'')+(p.rejected?' rejected':'');el.querySelector('.badges').innerHTML=badges(p);}
+  el.className='th'+(p.video?' video':'')+(pos===cur?' cur':'')+(p.picked?' picked':'')+(p.rejected?' rejected':'')+(SEL.has(p.stem)?' sel':'');el.querySelector('.badges').innerHTML=badges(p);}
 function updateHeader(){
   let pk=0,rj=0,pend=0;S.photos.forEach(p=>{if(p.picked)pk++;if(p.rejected)rj++;if(p.picked&&!p.in_working&&!p.video)pend++;});
   const left=S.photos.length-pk-rj;
@@ -6881,7 +7009,7 @@ function updateHud(){const p=P();if(!p)return;
   const lin=(p.edits?`   edited ${p.edits}×`:'')+(p.exports?`   exported ${p.exports}×`:'');
   $('#hud').textContent=`${cur+1} / ${vis.length}   ${p.stem}   ${p.exts.join(' + ')}${lin}   ${Z.fit?'Fit':'Zoom'}${pct&&!Z.fit?' '+pct:''}`;}
 function go(pos){if(!vis.length)return;cur=Math.max(0,Math.min(vis.length-1,pos));show();}
-function setMode(m){mode=m;$('#thumbs').className=m==='grid'?'grid':'strip';if(m==='grid')$('#vid').pause();layoutFloat();show();renderVsum();refit();loadTimeline();}
+function setMode(m){mode=m;$('#thumbs').className=m==='grid'?'grid':'strip';if(m==='grid')$('#vid').pause();layoutFloat();show();renderVsum();refit();loadTimeline();selBar();}
 function gridCols(){const t=$('#thumbs'),c=t.children[0];if(!c)return 1;return Math.max(1,Math.round((t.clientWidth-24)/(c.offsetWidth+8)));}
 async function mark(action){
   const p=P();if(!p)return;
@@ -7093,10 +7221,10 @@ setInterval(refreshFlags,8000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(view==='shoot')refreshFlags();else if(view==='dash')openDash();}});
 /* ---- right-click: open in Pixelmator / Lightroom / Photoshop … ---- */
 let APPS=null;
-async function apps(){if(!APPS){try{APPS=(await api('/api/apps')).apps;}catch(e){APPS=[];}}
-  const want=isV()?'video':'photo';return APPS.filter(a=>a.kind===want||a.kind==='any');}
-const appKey=()=>isV()?'pf_vapp':'pf_app';
-function lastApp(list){let l=null;try{l=localStorage.getItem(appKey());}catch(e){}return list.find(a=>a.path===l)||list[0];}
+async function apps(video=isV()){if(!APPS){try{APPS=(await api('/api/apps')).apps;}catch(e){APPS=[];}}
+  const want=video?'video':'photo';return APPS.filter(a=>a.kind===want||a.kind==='any');}
+const appKey=(video=isV())=>video?'pf_vapp':'pf_app';
+function lastApp(list,video=isV()){let l=null;try{l=localStorage.getItem(appKey(video));}catch(e){}return list.find(a=>a.path===l)||list[0];}
 async function openIn(app,which){const p=P();if(!p)return;
   if(p.video)$('#vid').pause();
   try{const r=await api('/api/open',{shoot:S.name,stem:p.stem,app:app.path||app,which});
@@ -7130,6 +7258,21 @@ async function showCtx(e){
     else if(d.pp)postPhotos(prj[+d.pp].name,[S.name+'|'+p.stem]);
     else if(d.pu)api('/api/project',{name:prj[+d.pu].name,unpost_photo:S.name+'|'+p.stem}).then(()=>toast('Unmarked')).catch(er=>toast(er.message));};
 }
+/* right-click on one of several chosen photos: the menu is about all of them */
+async function showSelCtx(e){
+  e.preventDefault();const ps=selPhotos(),{what,video}=selApps(ps),list=await apps(video),def=lastApp(list,video),m=$('#ctx');if(!m)return;
+  const w=what.filter(p=>p.in_working).length,o=what.length-w,left=ps.length-what.length,g=mode==='grid',k=x=>g?`<span class="k">${x}</span>`:'';
+  const from=video?'the videos in Import':w&&o?`${w} from Working, ${o} from Import (not copied yet)`:w?'the Working copies':'the originals in Import (not copied yet)';
+  m.innerHTML=`<div class="hd">${ps.length} selected · opens ${from}${left?` · ${left} video${left>1?'s':''} left out`:''}</div>`
+    +list.map((a,i)=>`<div class="it" data-a="${i}"><span>Open ${what.length} in ${esc(a.name)}</span>${def&&a.path===def.path?k('Tab'):''}</div>`).join('')
+    +(list.length?'':`<div class="it" data-d="1"><span>Open ${what.length} with default app</span></div>`)
+    +`<div class="sep"></div><div class="it" data-fi="1"><span>Show ${ps.length} in Finder</span></div><div class="sep"></div>
+      <div class="it" data-m="pick"><span>${selVerbs(ps).pick} ${ps.length}</span>${k('F')}</div><div class="it" data-m="reject"><span>${selVerbs(ps).reject} ${ps.length}</span>${k('X')}</div><div class="it" data-m="clear"><span>Unmark ${ps.length}</span>${k('C')}</div>`;
+  m.style.display='block';m.style.left=Math.min(e.clientX,innerWidth-m.offsetWidth-8)+'px';m.style.top=Math.min(e.clientY,innerHeight-m.offsetHeight-8)+'px';
+  m.onclick=ev=>{const it=ev.target.closest('.it');if(!it)return;hideCtx();const d=it.dataset;
+    if(d.a)openSel(list[+d.a]);else if(d.d)openSel('default');else if(d.m)markMany(d.m);
+    else if(d.fi)openMany(ps.map(p=>({shoot:S.name,stem:p.stem})),'finder');};
+}
 document.addEventListener('mousedown',e=>{if(!e.target.closest('#ctx'))hideCtx();});
 async function openDefaultEditor(){const list=await apps();const a=lastApp(list);if(a)openIn(a,'auto');else openIn('default','auto');}
 function pan(dx,dy){if(Z.fit)return;Z.x-=dx;Z.y-=dy;clampZ();applyZ();}
@@ -7146,6 +7289,7 @@ async function toggleDone(){
   try{await api('/api/shootflag',{shoot:S.name,done:!S.manual_done});S.manual_done=!S.manual_done;updateHeader();toast(S.manual_done?'Shoot marked done':'Shoot reopened');}catch(e){toast(e.message);}
 }
 document.addEventListener('keydown',e=>{
+  if(view==='shoot'&&e.metaKey&&!e.shiftKey&&!e.altKey&&!e.ctrlKey&&e.key.toLowerCase()==='a'){e.preventDefault();SEL=new Set(vis.map(i=>S.photos[i].stem));paintSel();return;}
   if(view!=='shoot'||e.metaKey||e.ctrlKey||e.altKey)return;
   const k=e.key.toLowerCase();let h=true;
   if($('#ctx').style.display==='block'){if(k==='escape'){hideCtx();e.preventDefault();return;}hideCtx();}
@@ -7164,6 +7308,8 @@ document.addEventListener('keydown',e=>{
   else if(k==='s'||k==='arrowdown')go(cur+step);
   else if(k==='w'||k==='arrowup')go(cur-step);
   else if(k==='home')go(0);else if(k==='end')go(vis.length-1);
+  else if(selKeys()&&' fpxcu'.includes(k)&&k.length===1)markMany(k==='x'?'reject':k==='c'||k==='u'?'clear':'pick');
+  else if(selKeys()&&k==='tab')openSel();
   else if(k===' '||k==='f'||k==='p')mark('pick');
   else if(k==='x')mark('reject');
   else if(k==='c'||k==='u')mark('clear');
@@ -7182,7 +7328,7 @@ document.addEventListener('keydown',e=>{
   else if(k==='b'&&single)setDrawMode(!drawMode);
   else if(k==='v'&&single){const p=P();if(p&&p.boxes&&p.boxes.length){p.boxes=[];saveBoxes(p);toast('Crop notes cleared');}}
   else if(k==='r'){auto=!auto;updateHeader();toast('Auto-advance '+(auto?'on':'off'));}
-  else if(k==='escape'||k==='`'){if(drawMode)setDrawMode(false);else if(single&&!Z.fit)setFit();else if(!single)setMode('loupe');else location.hash='#/';}
+  else if(k==='escape'||k==='`'){if(drawMode)setDrawMode(false);else if(SEL.size)clearSel();else if(single&&!Z.fit)setFit();else if(!single)setMode('loupe');else location.hash='#/';}
   else h=false;
   if(h)e.preventDefault();
 });

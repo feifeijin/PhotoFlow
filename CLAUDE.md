@@ -36,6 +36,7 @@ PhotoFlow 负责把这个循环可视化、记录每张照片的修图和导出�
   - 修图/导出历史：`record_history()` → `history.jsonl`，`snapshot.json` 用于比对文件变化
   - 相机卡自动导入：`watch_cards()` 监视 `/Volumes`，`import_cards()` 写入 `01_Import`。**只认索尼**：`sony_roots()` 要求卡上真的有索尼照片/视频（`xxxMSDCF`、ARW、EXIF Make、M4ROOT/CLIP），空的索尼文件夹不算；Insta360、GoPro 等一律忽略（它们走另外的流程）
   - 用外部软件打开：`detect_apps()`、`open_photo()`（Pixelmator Pro、Lightroom、Final Cut 等）
+  - 多选（选片页和 📷 全部照片）：⇧ 拖动框选（`bindMarquee()`）、⇧ 点选范围、⌘ 点选、⌘A；右键或底部条「Open N in …」→ `openMany()` → `/api/open-many` → `open_photos()`，一次 `open -a` 把全部文件交给同一个 App（有 Working 副本就用副本，否则用 Import 原片；只打开，不改）。选片页网格里 F / X / C / Tab 对选中的全部生效（`markMany()`）；全部照片里一摞只打开显示的那一张（`phChosen()`）
   - 系列项目（小红书）：`projects.json`，`DEFAULT_PROJECTS` 里是「湘南101」的默认配置（关键词 + GPS 范围匹配拍摄）
   - AI 功能：通过本机 `claude` CLI 调用（`claude_json()`），用拼好的 contact sheet 一次给 AI 看多张图。打分 `ai_suggest()`、组图补全 `ai_fill()`、文案 `ai_caption()`、模板编辑 `ai_template()`、封面/信息卡文字 `ai_card()`（进入成图时自动写一次空字段；日落时间 `sun_times()` 和拍摄时间在本地算，不让 AI 编）。模型可用 `PHOTOFLOW_*_MODEL` 环境变量切换
   - 平台版本与导出：`PLATFORMS`、`set_version()`、`render_version()`、`export_set()`（不需要裁切的 JPEG 用 `export_version()` 原样复制，不二次压缩）
