@@ -1694,7 +1694,7 @@ def project_summary(name):
                                     key=lambda x: -x["trashed"])),
         "posted": proj["posted"][::-1],
         "claude": CLAUDE_BIN, "stats": proj.get("stats"), "campaigns": proj.get("campaigns", ""),
-        "campaigns_live": len(live_campaigns(proj)),
+        "campaigns_live": len(live_campaigns(proj)), "note_match": note_options(proj, name),
         "runs": proj.get("runs", [])[-5:][::-1],
         "roll": with_orient([x for x in proj.get("roll", []) if not any(p["id"] in posted_ids for p in x["photos"])]),
         "since_keep": proj.get("rolls_since_keep", 0),
@@ -1864,6 +1864,9 @@ def project_update(name, body):
             add_posted(proj, ids, clean_url(body.get("url")), (sug or {}).get("title", "") or body.get("title", ""),
                        (sug or {}).get("id"))
         if "unpost" in body:
+            # an undone match is not made again by the next import
+            proj["note_skip"] = (proj.get("note_skip") or []) + [
+                p["note"] for p in proj["posted"] if p.get("time") == body["unpost"] and p.get("note")]
             proj["posted"] = [p for p in proj["posted"] if p.get("time") != body["unpost"]]
         if "unpost_photo" in body:
             for e in proj["posted"]:
@@ -1991,6 +1994,108 @@ def read_xlsx(data):
         raise ValueError("Can't read this file – choose the .xlsx exported from 小红书创作服务平台")
 
 
+def _tkey(t):
+    """A title without punctuation, emoji and glyph variants, to compare it with the published one."""
+    return re.sub(r"[\W_]+", "", nfc(t or "").replace("鵠", "鹄")).lower()
+
+
+def _note_time(at):
+    return time.mktime(time.strptime(at, "%Y-%m-%d %H:%M"))
+
+
+def _note_targets(proj, pname):
+    """What a note can belong to: posts without a note yet, and unpublished sets in 待修图发布 / 成图."""
+    gone = {pid for e in proj["posted"] for pid in e["photos"]}
+    done = {e.get("suggestion") for e in proj["posted"]}
+    sets = [x for x in live_suggestions(proj, [], gone) if x.get("status") in ("queued", "ready") and x["id"] not in done]
+    return ([("p:%r" % e["time"], e.get("title") or "", e["photos"], e) for e in proj["posted"] if not e.get("note")],
+            [("s:" + x["id"], fill_no(x.get("title"), x.get("post_no"), pname), [q["id"] for q in x["photos"]], x) for x in sets])
+
+
+def _free_notes(proj):
+    used = {e.get("note") for e in proj["posted"]}
+    return [n for n in (proj.get("stats") or {}).get("notes", []) if n["at"] not in used and n["title"]]
+
+
+def _link_note(proj, note, target):
+    """Connect a published note with a post, or mark a set as posted at the time it was really published."""
+    kind, x = target[0][0], target[3]
+    if kind == "p":
+        x.update(note=note["at"], title=note["title"])
+        return x
+    t = _note_time(note["at"])
+    while any(e["time"] == t for e in proj["posted"]):  # the time is also a post's id
+        t += 1
+    add_posted(proj, target[2], "", note["title"], x["id"])
+    e = proj["posted"][-1]
+    e.update(time=t, note=note["at"])
+    proj["posted"].sort(key=lambda y: y["time"])
+    return e
+
+
+def match_notes(proj, pname):
+    """After an import: the same title on exactly one note and one post / set → connected by itself."""
+    linked = marked = 0
+    skip, free = set(proj.get("note_skip") or []), _free_notes(proj)
+    for n in free:
+        k = _tkey(n["title"])
+        if len(k) < 4 or sum(1 for m in free if _tkey(m["title"]) == k) > 1:
+            continue
+        posts, sets = _note_targets(proj, pname)
+        hit = [t for t in posts + sets if _tkey(t[1]) == k]
+        if len(hit) != 1:
+            continue
+        if hit[0][0][0] == "p":
+            _link_note(proj, n, hit[0])
+            linked += 1
+        # not by itself: undone before, a video, some photos already in another post, or a set / text made after publishing
+        elif n["at"] not in skip and n["kind"] != "视频" and not hit[0][3].get("removed") \
+                and max(hit[0][3].get("captioned") or 0, hit[0][3].get("time") or 0) < _note_time(n["at"]) + 86400:
+            _link_note(proj, n, hit[0])["auto"] = True
+            marked += 1
+    return linked, marked
+
+
+def note_options(proj, pname):
+    """Notes that look like one of your posts or sets, for you to confirm: a similar title, or marked at about that time."""
+    import difflib
+    skip, out = set(proj.get("note_skip") or []), []
+    free = [n for n in _free_notes(proj) if n["at"] not in skip]
+    if not free:
+        return out
+    posts, sets = _note_targets(proj, pname)
+    for n in free:
+        k, t, opts = _tkey(n["title"]), _note_time(n["at"]), []
+        for to, title, photos, x in posts + sets:
+            r = difflib.SequenceMatcher(None, k, _tkey(title), False).ratio() if title else 0
+            near = to[0] == "p" and abs(x["time"] - t) < 3 * 3600
+            if r >= 0.6 or near:
+                opts.append((r + (0.5 if near else 0), {"to": to, "title": title, "photos": photos[:9], "posted": to[0] == "p"}))
+        if opts:
+            out.append({"at": n["at"], "title": n["title"], "options": [o for _, o in sorted(opts, key=lambda o: -o[0])[:3]]})
+    return out
+
+
+def note_match(name, at, to):
+    """Your answer for one note: connect it to a post / set, or ("") none of these."""
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+        n = next((x for x in _free_notes(proj) if x["at"] == at), None)
+        if not n:
+            raise KeyError("Note not found")
+        if to:
+            posts, sets = _note_targets(proj, pname)
+            t = next((x for x in posts + sets if x[0] == to), None)
+            if not t:
+                raise KeyError("Set not found")
+            _link_note(proj, n, t)
+        else:
+            proj["note_skip"] = (proj.get("note_skip") or []) + [at]
+        save_projects(pr)
+    return {"ok": True}
+
+
 def import_stats(name, data, force=False):
     rows = read_xlsx(data)
     h = next((i for i, r in enumerate(rows) if "笔记标题" in r and "曝光" in r), None)
@@ -2024,8 +2129,10 @@ def import_stats(name, data, force=False):
         new = sum(1 for n in notes if n["at"] not in old)
         old.update({n["at"]: n for n in notes})
         proj["stats"] = {"time": time.time(), "notes": sorted(old.values(), key=lambda n: n["at"], reverse=True)[:1000]}
+        linked, marked = match_notes(proj, pname)
+        ask = len(note_options(proj, pname))
         save_projects(pr)
-    return {"ok": True, "new": new, "updated": len(notes) - new, "total": len(old)}
+    return {"ok": True, "new": new, "updated": len(notes) - new, "total": len(old), "linked": linked, "marked": marked, "ask": ask}
 
 
 def live_campaigns(proj):
@@ -2045,8 +2152,10 @@ def post_facts(proj):
         key = lambda t: re.sub(r"\W+", "", nfc(t or ""))
         tags = {key(x.get("title")): x.get("tags") for x in proj["suggestions"] if x.get("tags") and x.get("title")}
         lines = []
+        byid = {x["id"]: x.get("tags") for x in proj["suggestions"]}
+        linked = {e["note"]: byid.get(e.get("suggestion")) for e in proj["posted"] if e.get("note")}
         for n in notes[:40]:
-            t = tags.get(key(n["title"])) if n["title"] else None
+            t = linked.get(n["at"]) or (tags.get(key(n["title"])) if n["title"] else None)
             lines.append("- %s %s「%s」 exposure %d, cover click %.1f%%, likes %d, saves %d, comments %d, avg %ds%s" % (
                 n["at"], n["kind"], n["title"], n["imp"], n["ctr"] * 100, n["likes"], n["saves"], n["comments"], n["dur"],
                 "; tags " + " ".join(t) if t else ""))
@@ -5444,6 +5553,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(ai_caption(body.get("name", ""), body.get("set", ""), str(body.get("post_no", "")).strip()[:10]))
             elif u == "/api/ai-tags":
                 self.json(ai_tags(body.get("name", ""), body.get("set", "")))
+            elif u == "/api/note-match":
+                self.json(note_match(body.get("name", ""), body.get("at", ""), body.get("to", "")))
             elif u == "/api/tags-undo":
                 self.json(tags_undo(body.get("name", ""), body.get("set", "")))
             elif u == "/api/ai-batch":
@@ -5596,6 +5707,7 @@ select{font:inherit;color:var(--text);background:var(--panel2);border:1px solid 
 .simgs{display:flex;gap:8px;min-width:0}
 .simgs figure{margin:0;flex:1;min-width:0}
 .simgs img{width:100%;height:300px;object-fit:cover;border-radius:6px;cursor:pointer;background:#000}
+.nm1{padding:8px 0;border-top:1px solid var(--line);margin-top:8px}.nm1 .prow{border:0}
 .tagrow{margin-top:4px}.tagrow button{font-size:12px;padding:2px 8px;margin-right:4px}
 .stbl{border-collapse:collapse;font-size:13px;width:100%;margin-top:8px}.stbl th,.stbl td{padding:4px 8px;text-align:right;border-bottom:1px solid rgba(128,128,128,.22);white-space:nowrap}
 .stbl th:first-child,.stbl td:first-child{text-align:left;white-space:normal}.stbl .hi{color:#8fd19e;font-weight:600}.stwrap{overflow-x:auto;max-height:420px;overflow-y:auto}
@@ -5982,7 +6094,8 @@ async function openProject(name){
    </div>
    <div class="pane" data-p="posted">
    ${statsPane(P)}
-   <div>${P.posted.map(x=>`<div class="prow"><span class="nm">${x.url?`<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title||'小红书 post')} ↗</a>`:esc(x.title||'(untitled)')}</span><span class="sub">${new Date(x.time*1000).toLocaleDateString()} · ${x.photos.length} photo${x.photos.length>1?'s':''}${x.url?'':' · no link'}</span><span class="pth">${x.photos.map(id=>{const [s,t]=id.split('|');return `<img data-pid="${esc(id)}" title="${esc(t)} · right-click for more" src="${pthumb({shoot:s,stem:t})}">`;}).join('')}</span><button data-l="${x.time}">${x.url?'Edit link':'Add link'}</button><button data-u="${x.time}" style="margin-left:0">Undo</button></div>`).join('')||'<div class="sub">Nothing marked as posted yet. Right-click a photo (here or while culling) to mark it.</div>'}</div>
+   ${matchPane(P)}
+   <div>${P.posted.map(x=>`<div class="prow"><span class="nm">${x.url?`<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title||'小红书 post')} ↗</a>`:esc(x.title||'(untitled)')}</span><span class="sub"${x.auto?' title="导入数据表格时按标题自动标记的，不对就点 Undo"':''}>${x.auto?'🔗 自动 · ':x.note?'📈 · ':''}${x.note?esc(x.note.slice(0,10)):new Date(x.time*1000).toLocaleDateString()} · ${x.photos.length} photo${x.photos.length>1?'s':''}${x.url?'':' · no link'}</span><span class="pth">${x.photos.map(id=>{const [s,t]=id.split('|');return `<img data-pid="${esc(id)}" title="${esc(t)} · right-click for more" src="${pthumb({shoot:s,stem:t})}">`;}).join('')}</span><button data-l="${x.time}">${x.url?'Edit link':'Add link'}</button><button data-u="${x.time}" style="margin-left:0">Undo</button></div>`).join('')||'<div class="sub">Nothing marked as posted yet. Right-click a photo (here or while culling) to mark it.</div>'}</div>
    </div>
    <div class="pane" data-p="settings">
    <div id="tplpanel" class="tplpanel"></div>
@@ -6263,7 +6376,7 @@ function statsPane(P){
   const st=P.stats,N=(st&&st.notes)||[],med=k=>{const v=N.map(n=>n[k]).sort((a,b)=>a-b);return v.length?v[v.length>>1]:0;};
   const days=st?Math.floor((Date.now()/1000-st.time)/86400):0,mi=med('imp'),mc=med('ctr');
   return `<details class="rules" id="stbox" open><summary>📈 笔记数据和标签 <span class="sub">${N.length?`${N.length} 篇 · ${days?days+' 天前更新':'今天更新'}`:'还没导入'}${P.campaigns_live?` · ${P.campaigns_live} 个活动进行中`:''}</span></summary>
-   <div class="sub" style="margin:6px 0">从小红书创作服务平台导出「笔记列表明细表」（.xlsx），在这里导入。同一篇会更新，不会重复。AI 写文案、配组和选标签时会参考。建议每 1–2 周导入一次。</div>
+   <div class="sub" style="margin:6px 0">从小红书创作服务平台导出「笔记列表明细表」（.xlsx），在这里导入。同一篇会更新，不会重复。标题和你的组一样时，会自动标记为已发布。AI 写文案、配组和选标签时会参考。建议每 1–2 周导入一次。</div>
    <div class="bar-row"><button id="stimp" class="${!N.length||days>=14?'primary':''}">📥 导入数据表格</button><input type="file" id="stfile" accept=".xlsx" style="display:none">
     <button id="tagall" title="All sets in 待修图发布 and 成图 that have a text, in one AI call (a few cents)">🏷 更新全部标签</button>${N.length&&days>=14?'<span class="warnc">数据超过两周了，建议重新导出一次</span>':''}</div>
    <div style="margin:10px 0 2px;font-weight:600">🎯 正在进行的活动话题</div>
@@ -6272,14 +6385,24 @@ function statsPane(P){
    <div class="bar-row"><button id="campsave">保存活动</button></div>
    ${N.length?`<div class="sub" style="margin-top:8px">中位数：曝光 ${mi} · 封面点击率 ${(mc*100).toFixed(1)}%。绿色 = 比中位数高三成以上。</div><div class="stwrap"><table class="stbl"><thead><tr><th>笔记</th><th>发布</th><th>曝光</th><th>点击率</th><th>点赞</th><th>收藏</th><th>评论</th><th>停留</th></tr></thead><tbody>${N.map(n=>`<tr><td>${esc(n.title||'（没有标题）')}</td><td>${esc(n.at)}</td><td class="${n.imp>mi*1.3?'hi':''}">${n.imp}</td><td class="${n.ctr>mc*1.3?'hi':''}">${(n.ctr*100).toFixed(1)}%</td><td>${n.likes}</td><td>${n.saves}</td><td>${n.comments}</td><td>${n.dur}s</td></tr>`).join('')}</tbody></table></div>`:''}
   </details>`;}
+/* notes whose title is only similar: you confirm which post / set they are */
+function matchPane(P){
+  const M=P.note_match||[];if(!M.length)return '';
+  return `<div class="rules" id="nmbox"><b>🔗 这几篇笔记是哪一组？</b> <span class="sub">标题不完全一样，或发布时间接近，需要你确认</span>
+   ${M.map((n,i)=>`<div class="nm1" data-at="${esc(n.at)}"><div><b>${esc(n.title)}</b> <span class="sub">${esc(n.at)}</span> <button data-to="" title="以后不再问这一篇">都不是</button></div>
+    ${n.options.map(o=>`<div class="prow"><span class="nm">${esc(o.title||'（没有标题）')}</span><span class="sub">${o.posted?'已标记发布':'还没标记发布'}</span><span class="pth">${o.photos.map(id=>{const [s,t]=id.split('|');return `<img title="${esc(t)}" src="${pthumb({shoot:s,stem:t})}">`;}).join('')}</span><button data-to="${esc(o.to)}">就是这组</button></div>`).join('')}</div>`).join('')}</div>`;}
 function bindStats(P){
+  app.querySelectorAll('#nmbox .nm1 button').forEach(b=>b.onclick=()=>{const row=b.closest('.nm1');row.querySelectorAll('button').forEach(x=>x.disabled=true);
+    api('/api/note-match',{name:P.name,at:row.dataset.at,to:b.dataset.to}).then(async()=>{toast(b.dataset.to?'已对上，标记为已发布':'好，不再问这一篇');
+      const d=app.querySelector('.dash'),y=d?d.scrollTop:0;await openProject(P.name);const d2=app.querySelector('.dash');if(d2)d2.scrollTop=y;})
+      .catch(e=>{toast(e.message);row.querySelectorAll('button').forEach(x=>x.disabled=false);});});
   const f=$('#stfile');if(!f)return;
   $('#stimp').onclick=()=>f.click();
   f.onchange=async()=>{const file=f.files[0];f.value='';if(!file)return;
     const send=async force=>{const r=await fetch(`/api/stats-import?name=${encodeURIComponent(P.name)}${force?'&force=1':''}`,{method:'POST',body:file}),j=await r.json();if(!r.ok)throw new Error(j.error||'Import failed');return j;};
     try{let r=await send(false);
       if(r.confirm){if(!confirm(`这份表格里 ${r.total} 篇笔记，只有 ${r.hit} 篇像「${P.name}」的内容，可能是另一个账号的：\n\n${r.titles.join('\n')}\n\n还是要导入吗？`))return;r=await send(true);}
-      toast(`📈 新增 ${r.new} 篇，更新 ${r.updated} 篇`,4000);await openProject(P.name);}catch(e){toast(e.message,5000);}};
+      await openProject(P.name);toast(`📈 新增 ${r.new} 篇，更新 ${r.updated} 篇${r.marked?` · 自动标记 ${r.marked} 组已发布`:''}${r.ask?` · ${r.ask} 篇要你确认`:''}`,6000);}catch(e){toast(e.message,5000);}};
   $('#campsave').onclick=()=>api('/api/project',{name:P.name,campaigns:$('#camp').value}).then(()=>{toast('活动已保存');openProject(P.name);}).catch(e=>toast(e.message));
   $('#tagall').onclick=()=>{const out=new Set(P.posted.map(x=>x.suggestion)),n=P.suggestions.filter(x=>!out.has(x.id)&&(x.status==='queued'||x.status==='ready')&&(x.caption||x.title)).length;
     if(!n){toast('还没有写好文案的组');return;}if(confirm(`让 AI 重新选 ${n} 组的标签吗？\n旧标签会留着，每组都可以用回去。大约几美分。`))runTags('');};}

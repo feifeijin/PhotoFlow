@@ -42,6 +42,7 @@ PhotoFlow 负责把这个循环可视化、记录每张照片的修图和导出�
   - 平台版本与导出：`PLATFORMS`、`set_version()`、`render_version()`、`export_set()`（不需要裁切的 JPEG 用 `export_version()` 原样复制，不二次压缩）
   - 文案里的编号：存的时候保留「第N篇」/「N/101」，显示、复制、导出时用 `fill_no()`（页面 `fillNo()`）换成 `post_no`；保存文字前用 `keep_no()` 换回 N；改编号一律走 `set_post_no()`
   - 📈 笔记数据和标签（项目「📮 Posted」页）：`import_stats()` 读小红书导出的「笔记列表明细表」.xlsx（`read_xlsx()`，按发布时间去重更新，像别的账号时先确认），存在项目的 `stats`；进行中的活动话题在 `campaigns`（每行一个，最后一个日期是截止日）。`post_facts()` 把两者写进文案、配组和标签的提示词；🏷 `ai_tags()` 一次更新一组或全部待发的组，旧标签在 `tags_prev`，可用 `tags_undo()` 换回。小红书没有公开的热门标签接口，不要让 AI 声称知道当下趋势
+  - 🔗 自动标记已发布：导入表格后 `match_notes()` 按标题（`_tkey()` 去掉标点和表情）把笔记和组对上，用真实发布时间写入 `posted`（`note` = 笔记发布时间，`auto` = 自动标记）；标题相近或时间接近的由 `note_options()` 列出，用户在 Posted 页确认（`note_match()`）；撤销过和选「都不是」的记在 `note_skip`，不再自动匹配。不爬小红书
   - 照片方向（横/竖）：`photo_orient()` 读 EXIF 尺寸+旋转，`_compat()` 保证一组只用同一方向；🎲 范围（只 Pick / 全部）：`pool_ok()`；🔎 按关键词摇（项目设置 `roll_q`，匹配 AI 描述/标签/拍摄文件夹，近义词见 `KW_RELATED`）
   - 修图状态自动刷新：页面每 4 秒和切回窗口时请求 `/api/edit-states`
   - 📷 全部照片（项目分页）：`project_photo_list()` → `/api/project-photos`，按拍摄分组，可筛选（Pick / 已修完 / 在待修图·成图 / 已发布 / Rejected）和搜索；左栏按文件夹浏览（`drawFolders()` / `setFolder()`，W / S 切换，每个项目记住上次的文件夹）
