@@ -1693,7 +1693,8 @@ def project_summary(name):
         "trash": with_orient(sorted([dict(x, paid=is_paid(x)) for x in proj["suggestions"] if x.get("trashed")],
                                     key=lambda x: -x["trashed"])),
         "posted": proj["posted"][::-1],
-        "claude": CLAUDE_BIN,
+        "claude": CLAUDE_BIN, "stats": proj.get("stats"), "campaigns": proj.get("campaigns", ""),
+        "campaigns_live": len(live_campaigns(proj)),
         "runs": proj.get("runs", [])[-5:][::-1],
         "roll": with_orient([x for x in proj.get("roll", []) if not any(p["id"] in posted_ids for p in x["photos"])]),
         "since_keep": proj.get("rolls_since_keep", 0),
@@ -1842,6 +1843,8 @@ def project_update(name, body):
                 else EDIT_PROMPT_PIXELMATOR
         if "context" in body:
             proj["context"] = str(body["context"] or "")[:20000]
+        if "campaigns" in body:
+            proj["campaigns"] = str(body["campaigns"] or "")[:4000]
         if "group_prompt" in body:
             proj["group_prompt"] = str(body["group_prompt"])[:4000]
         if "set_min" in body or "set_max" in body:
@@ -1946,6 +1949,206 @@ def set_range(proj):
     return lo, hi
 
 
+# ---- 📈 how past 小红书 notes did (the .xlsx the creator site exports) and the running campaigns
+STAT_COLS = {"笔记标题": "title", "首次发布时间": "at", "体裁": "kind", "曝光": "imp", "观看量": "views", "封面点击率": "ctr",
+             "点赞": "likes", "评论": "comments", "收藏": "saves", "涨粉": "follows", "分享": "shares", "人均观看时长": "dur"}
+
+
+def read_xlsx(data):
+    """Rows of the first sheet as lists of strings (standard library only)."""
+    import io
+    import zipfile
+    import xml.etree.ElementTree as ET
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+        if sum(i.file_size for i in z.infolist()) > 50 << 20:
+            raise ValueError("The file is too big")
+        text = lambda e: "".join(t.text or "" for t in e.iter(ns + "t"))
+        shared = [text(x) for x in ET.fromstring(z.read("xl/sharedStrings.xml")).iter(ns + "si")] \
+            if "xl/sharedStrings.xml" in z.namelist() else []
+        sheet = sorted(n for n in z.namelist() if re.match(r"xl/worksheets/sheet\d+\.xml$", n))[0]
+        out = []
+        for r in ET.fromstring(z.read(sheet)).iter(ns + "row"):
+            row = []
+            for c in r.iter(ns + "c"):
+                m = re.match(r"[A-Z]+", c.get("r") or "")
+                i = len(row)
+                if m:
+                    i = 0
+                    for ch in m.group(0):
+                        i = i * 26 + ord(ch) - 64
+                    i -= 1
+                if i > 500:
+                    continue
+                row += [""] * (i + 1 - len(row))
+                v = c.find(ns + "v")
+                row[i] = text(c) if c.get("t") == "inlineStr" else "" if v is None else \
+                    shared[int(v.text)] if c.get("t") == "s" else (v.text or "")
+            out.append(row)
+        return out
+    except (zipfile.BadZipFile, KeyError, IndexError, ET.ParseError):
+        raise ValueError("Can't read this file – choose the .xlsx exported from 小红书创作服务平台")
+
+
+def import_stats(name, data, force=False):
+    rows = read_xlsx(data)
+    h = next((i for i, r in enumerate(rows) if "笔记标题" in r and "曝光" in r), None)
+    if h is None:
+        raise ValueError("这个表格里没有「笔记标题」和「曝光」– 请选小红书导出的「笔记列表明细表」")
+    cols = {STAT_COLS[c]: i for i, c in enumerate(rows[h]) if c in STAT_COLS}
+    notes = []
+    for r in rows[h + 1:]:
+        get = lambda k: r[cols[k]].strip() if k in cols and cols[k] < len(r) else ""
+        n = {"title": get("title")[:200], "at": "", "kind": get("kind")[:10]}
+        m = re.match(r"(\d{4})\D(\d{1,2})\D(\d{1,2})\D+(\d{1,2})\D(\d{1,2})", get("at"))
+        if not m:
+            continue
+        n["at"] = "%s-%02d-%02d %02d:%02d" % (m.group(1), *map(int, m.groups()[1:]))
+        for k in ("imp", "views", "ctr", "likes", "comments", "saves", "follows", "shares", "dur"):
+            try:
+                n[k] = round(float(get(k) or 0), 4)
+            except ValueError:
+                n[k] = 0
+        notes.append(n)
+    if not notes:
+        raise ValueError("No notes found in this file")
+    with PROJ_LOCK:
+        pr = load_projects()
+        pname, proj = get_project(pr, name)
+        old = {n["at"]: n for n in (proj.get("stats") or {}).get("notes", [])}
+        words = [nfc(k) for k in proj["keywords"]] + [nfc(re.sub(r"\d+$", "", pname))]
+        hit = sum(1 for n in notes if n["at"] in old or any(w and w in nfc(n["title"]) for w in words))
+        if hit * 2 < len(notes) and not force:  # probably the export of another account
+            return {"confirm": True, "hit": hit, "total": len(notes), "titles": [n["title"] for n in notes[:4]]}
+        new = sum(1 for n in notes if n["at"] not in old)
+        old.update({n["at"]: n for n in notes})
+        proj["stats"] = {"time": time.time(), "notes": sorted(old.values(), key=lambda n: n["at"], reverse=True)[:1000]}
+        save_projects(pr)
+    return {"ok": True, "new": new, "updated": len(notes) - new, "total": len(old)}
+
+
+def live_campaigns(proj):
+    """Campaign lines that are not over yet (the last date in a line is its end; no date = always on)."""
+    today, out = time.strftime("%Y-%m-%d"), []
+    for ln in str(proj.get("campaigns") or "").splitlines():
+        d = re.findall(r"(\d{4})\D(\d{1,2})\D(\d{1,2})", ln)
+        if ln.strip() and (not d or "%s-%02d-%02d" % (d[-1][0], int(d[-1][1]), int(d[-1][2])) >= today):
+            out.append(ln.strip()[:300])
+    return out[:20]
+
+
+def post_facts(proj):
+    """Results of past notes and running campaigns, as text for the AI ("" when there is nothing)."""
+    out, notes = [], (proj.get("stats") or {}).get("notes", [])
+    if notes:
+        key = lambda t: re.sub(r"\W+", "", nfc(t or ""))
+        tags = {key(x.get("title")): x.get("tags") for x in proj["suggestions"] if x.get("tags") and x.get("title")}
+        lines = []
+        for n in notes[:40]:
+            t = tags.get(key(n["title"])) if n["title"] else None
+            lines.append("- %s %s「%s」 exposure %d, cover click %.1f%%, likes %d, saves %d, comments %d, avg %ds%s" % (
+                n["at"], n["kind"], n["title"], n["imp"], n["ctr"] * 100, n["likes"], n["saves"], n["comments"], n["dur"],
+                "; tags " + " ".join(t) if t else ""))
+        out.append("Results of the photographer's published 小红书 notes (small numbers: use them as hints, not proof; the "
+                   "newest notes are still collecting views):\n" + "\n".join(lines))
+    camp = live_campaigns(proj)
+    if camp:
+        out.append("小红书 campaigns running now. Use a campaign's tags only if the photos really fit its topic:\n- "
+                   + "\n- ".join(camp))
+    return "\n\n".join(out)
+
+
+TAGS_PROMPT = """You choose 小红书 hashtags for a photographer's posts.
+Project: {brief}
+
+Posts to tag:
+{sets}
+
+{facts}
+
+Rules:
+- 5 to 8 tags per post, most important first. Real words people search for: place, subject, season or light, camera, travel use.
+- Keep the series tag{series}. Every tag must be true for these photos; never invent a place or subject.
+- Mix 2–3 broad tags with 2–4 specific ones, and vary the specific ones between posts: the same list on every post is what we want to avoid.
+- Learn from the results above where they say something; don't claim to know what is trending today.
+- "why": one short Chinese sentence: what you changed and what it is based on.
+Do not read any files. Reply with ONLY JSON: {{"sets": {{"<id>": {{"tags": ["#…"], "why": "…"}}}}}}"""
+
+
+def ai_tags(name, set_id=""):
+    """🏷 New tags for one set, or for all sets in 待修图发布 and 成图 (one text-only call). The old ones are kept for undo."""
+    if AI["running"]:
+        raise ValueError("AI is already working")
+    with PROJ_LOCK:
+        pname, proj = get_project(load_projects(), name)
+    gone = {pid for p in proj["posted"] for pid in p["photos"]}
+    done = {p.get("suggestion") for p in proj["posted"]}  # published posts keep the tags they were posted with
+    sets = [x for x in live_suggestions(proj, [], gone) if x["id"] not in done and (
+        x["id"] == set_id if set_id else x.get("status") in ("queued", "ready") and (x.get("caption") or x.get("title")))][:40]
+    if not sets:
+        raise ValueError("还没有写好文案的组")
+    AI.update(running=True, step="🏷 正在更新标签…", done=0, total=1, error=None, project=pname, cost=0.0, mode="tags",
+              set=set_id or None, job=time.time())
+
+    def run():
+        d = os.path.join(CACHE, "ai", "t%d" % int(time.time()))
+        try:
+            os.makedirs(d, exist_ok=True)
+            lines = []
+            for x in sets:
+                seen = list(dict.fromkeys(t for p in x["photos"] for t in p.get("tags") or []))[:14]
+                lines.append("- id %s | title: %s | theme: %s | shoots: %s | in the photos: %s | text: %s | tags now: %s" % (
+                    x["id"], x.get("title", ""), x.get("intent") or x.get("theme", ""),
+                    ", ".join(sorted({p["shoot"] for p in x["photos"]})),
+                    "; ".join(p["subject"] for p in x["photos"] if p.get("subject"))[:300] + " " + "、".join(seen),
+                    re.sub(r"\s+", " ", x.get("caption") or "")[:300], " ".join(x.get("tags") or []) or "(none)"))
+            res, cost = claude_json(TAGS_PROMPT.format(
+                brief=proj["brief"] or pname, sets="\n".join(lines), facts=post_facts(proj) or "(no results of past notes yet)",
+                series=" #" + pname if re.search(r"\d$", pname) else ""), d, model=CAPTION_MODEL, effort="low")
+            AI["cost"] += cost or 0
+            got, n = res.get("sets") or {}, 0
+            with PROJ_LOCK:
+                pr = load_projects()
+                p2 = pr[pname]
+                for x in p2["suggestions"]:
+                    g = got.get(x["id"])
+                    if not isinstance(g, dict) or x["id"] not in {y["id"] for y in sets}:
+                        continue
+                    new = list(dict.fromkeys("#" + re.sub(r"[\s#]+", "", str(t)) for t in g.get("tags") or [] if str(t).strip(" #")))[:10]
+                    if new:
+                        if new != (x.get("tags") or []):
+                            x["tags_prev"] = x.get("tags") or []
+                        x["tags"], x["tags_why"], n = new, str(g.get("why") or "")[:200], n + 1
+                p2.setdefault("runs", []).append({"time": time.time(), "mode": "tags", "scored": 0, "cost": round(AI["cost"], 4)})
+                save_projects(pr)
+            if not n:
+                raise RuntimeError("Claude gave no tags")
+            AI.update(done=1, step="🏷 已更新 %d 组的标签" % n)
+        except Exception as e:
+            AI["error"] = str(e)
+            AI["step"] = "Error"
+        finally:
+            AI["running"] = False
+            shutil.rmtree(d, ignore_errors=True)
+
+    threading.Thread(target=run, daemon=True).start()
+    return dict(AI)
+
+
+def tags_undo(name, set_id):
+    with PROJ_LOCK:
+        pr = load_projects()
+        _, proj = get_project(pr, name)
+        s = _find_set(proj, set_id)
+        if not s or "tags_prev" not in s:
+            raise KeyError("Nothing to undo")
+        s["tags"] = s.pop("tags_prev")
+        s.pop("tags_why", None)
+        save_projects(pr)
+        return with_orient([dict(s)])[0]
+
+
 def with_rules(prompt, proj, context=False):
     """Put the photographer's own grouping instructions and set size into an AI prompt."""
     lo, hi = set_range(proj)
@@ -1958,6 +2161,9 @@ def with_rules(prompt, proj, context=False):
     if context and ctx:
         prompt += ("\n\nSeries context from the photographer (posting rules, past posts, story style). "
                    "Use it for grouping and writing; don't repeat ideas of past posts:\n" + ctx)
+    facts = post_facts(proj) if context else ""
+    if facts:
+        prompt += "\n\n" + facts
     rules = (proj.get("group_prompt") or "").strip()
     if rules:
         prompt += ("\n\nThe photographer's own instructions for this project – follow them closely "
@@ -4066,6 +4272,8 @@ def set_text(name, set_id, body):
         if "intent" in body and s.get("source") == "author":
             s["theme"] = s["intent"]
         if "tags" in body:
+            s.pop("tags_prev", None)
+            s.pop("tags_why", None)
             s["tags"] = ["#" + t.lstrip("#") for t in re.split(r"[\s,，、]+", str(body["tags"] or "")) if t.lstrip("#")][:15]
         s["edited"] = time.time()
         save_projects(pr)
@@ -5139,6 +5347,11 @@ class Handler(BaseHTTPRequestHandler):
             if pu.path == "/api/render-upload":
                 qq = {k: v[0] for k, v in urllib.parse.parse_qs(pu.query).items()}
                 return self.json(save_render(qq.get("name", ""), qq.get("set", ""), qq.get("kind", ""), self.rfile.read(n)))
+            if pu.path == "/api/stats-import":
+                qq = {k: v[0] for k, v in urllib.parse.parse_qs(pu.query).items()}
+                if n > 10 << 20:
+                    raise ValueError("The file is too big")
+                return self.json(import_stats(qq.get("name", ""), self.rfile.read(n), qq.get("force") == "1"))
             body = json.loads(self.rfile.read(n) or b"{}")
             u = urllib.parse.urlparse(self.path).path
             shoot = body.get("shoot", "")
@@ -5229,6 +5442,10 @@ class Handler(BaseHTTPRequestHandler):
                                   [str(f) for f in body.get("fields") or []][:12] or None, bool(body.get("auto"))))
             elif u == "/api/ai-caption":
                 self.json(ai_caption(body.get("name", ""), body.get("set", ""), str(body.get("post_no", "")).strip()[:10]))
+            elif u == "/api/ai-tags":
+                self.json(ai_tags(body.get("name", ""), body.get("set", "")))
+            elif u == "/api/tags-undo":
+                self.json(tags_undo(body.get("name", ""), body.get("set", "")))
             elif u == "/api/ai-batch":
                 self.json(ai_batch(body.get("name", ""), body.get("rounds") or BATCH_MAX, body.get("workers") or 4,
                                    cap=body.get("cap"), week_cap=body.get("week_cap")))
@@ -5379,6 +5596,9 @@ select{font:inherit;color:var(--text);background:var(--panel2);border:1px solid 
 .simgs{display:flex;gap:8px;min-width:0}
 .simgs figure{margin:0;flex:1;min-width:0}
 .simgs img{width:100%;height:300px;object-fit:cover;border-radius:6px;cursor:pointer;background:#000}
+.tagrow{margin-top:4px}.tagrow button{font-size:12px;padding:2px 8px;margin-right:4px}
+.stbl{border-collapse:collapse;font-size:13px;width:100%;margin-top:8px}.stbl th,.stbl td{padding:4px 8px;text-align:right;border-bottom:1px solid rgba(128,128,128,.22);white-space:nowrap}
+.stbl th:first-child,.stbl td:first-child{text-align:left;white-space:normal}.stbl .hi{color:#8fd19e;font-weight:600}.stwrap{overflow-x:auto;max-height:420px;overflow-y:auto}
 .simgs figcaption{font-size:12px;margin-top:5px}
 .edit{color:#ffd9a0;margin-top:3px;line-height:1.4}
 .theme{font-size:16px;font-weight:600;margin-bottom:4px}
@@ -5761,6 +5981,7 @@ async function openProject(name){
    <div id="trashbox" class="sugs">${P.trash.map(s=>sug(s,'trash')).join('')||'<div class="sub" style="padding:8px 0">The bin is empty.</div>'}</div>
    </div>
    <div class="pane" data-p="posted">
+   ${statsPane(P)}
    <div>${P.posted.map(x=>`<div class="prow"><span class="nm">${x.url?`<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title||'小红书 post')} ↗</a>`:esc(x.title||'(untitled)')}</span><span class="sub">${new Date(x.time*1000).toLocaleDateString()} · ${x.photos.length} photo${x.photos.length>1?'s':''}${x.url?'':' · no link'}</span><span class="pth">${x.photos.map(id=>{const [s,t]=id.split('|');return `<img data-pid="${esc(id)}" title="${esc(t)} · right-click for more" src="${pthumb({shoot:s,stem:t})}">`;}).join('')}</span><button data-l="${x.time}">${x.url?'Edit link':'Add link'}</button><button data-u="${x.time}" style="margin-left:0">Undo</button></div>`).join('')||'<div class="sub">Nothing marked as posted yet. Right-click a photo (here or while culling) to mark it.</div>'}</div>
    </div>
    <div class="pane" data-p="settings">
@@ -5797,6 +6018,7 @@ async function openProject(name){
     ['Open in shoot',()=>{JUMP=st;location.hash='#/shoot/'+encodeURIComponent(sh);}]]);});
   $('#addsh').onchange=e=>e.target.value&&upd({shoot:e.target.value,mode:'include'});
   $('#kw').onclick=()=>{const k=prompt('Folder keywords (comma separated)',P.keywords.join(', '));if(k!=null)upd({keywords:k.split(/[,，、]/)});};
+  bindStats(P);
   $('#gpsave').onclick=()=>{const lo=+$('#smin').value,hi=Math.max(lo,+$('#smax').value);
     api('/api/project',{name:P.name,context:$('#ctx').value,group_prompt:$('#gp').value,edit_prompt:$('#ep').value,set_min:lo,set_max:hi}).then(()=>{toast('Rules saved');openProject(P.name);}).catch(e=>toast(e.message));};
   $('#epreset').onclick=()=>{if(confirm('Replace the editing rules with the Pixelmator Pro (English) default?'))
@@ -5997,6 +6219,8 @@ function bindCards(root){
     if(q('.skip'))q('.skip').onclick=()=>upd({skip:id});
     if(q('.retouch'))q('.retouch').onclick=()=>openRetouch(id,true);
     if(q('.txt'))q('.txt').onclick=()=>editText(id);
+    if(q('.newtags'))q('.newtags').onclick=()=>runTags(id);
+    if(q('.oldtags'))q('.oldtags').onclick=()=>api('/api/tags-undo',{name:P.name,set:id}).then(s=>{const o=PRJ.suggestions.find(x=>x.id===id);if(o){delete o.tags_prev;delete o.tags_why;}replaceSet(s);toast('已用回旧标签');}).catch(e=>toast(e.message));
     if(q('.copy'))q('.copy').onclick=()=>{const t=q('.cap').innerText;navigator.clipboard.writeText(t).then(()=>toast('Copied'),()=>toast('Copy failed'));};
     if(q('.fill'))q('.fill').onclick=()=>editSet(id,'fill').then(s=>s&&toast('补全 – your photos kept, the rest drawn to match'));
     if(q('.addp'))q('.addp').onclick=()=>openPicker(id);
@@ -6034,8 +6258,34 @@ async function aiPoll(first){
   const ts=$('#tabst');if(ts)ts.innerHTML=a.running?'<span class="spin sm"></span> '+esc(a.step):'';
   if(a.running){aiTimer=setTimeout(aiPoll,1500);watchJob(a);}
 }
+/* 📈 results of past notes (小红书 export) + campaigns → used for captions and tags */
+function statsPane(P){
+  const st=P.stats,N=(st&&st.notes)||[],med=k=>{const v=N.map(n=>n[k]).sort((a,b)=>a-b);return v.length?v[v.length>>1]:0;};
+  const days=st?Math.floor((Date.now()/1000-st.time)/86400):0,mi=med('imp'),mc=med('ctr');
+  return `<details class="rules" id="stbox" open><summary>📈 笔记数据和标签 <span class="sub">${N.length?`${N.length} 篇 · ${days?days+' 天前更新':'今天更新'}`:'还没导入'}${P.campaigns_live?` · ${P.campaigns_live} 个活动进行中`:''}</span></summary>
+   <div class="sub" style="margin:6px 0">从小红书创作服务平台导出「笔记列表明细表」（.xlsx），在这里导入。同一篇会更新，不会重复。AI 写文案、配组和选标签时会参考。建议每 1–2 周导入一次。</div>
+   <div class="bar-row"><button id="stimp" class="${!N.length||days>=14?'primary':''}">📥 导入数据表格</button><input type="file" id="stfile" accept=".xlsx" style="display:none">
+    <button id="tagall" title="All sets in 待修图发布 and 成图 that have a text, in one AI call (a few cents)">🏷 更新全部标签</button>${N.length&&days>=14?'<span class="warnc">数据超过两周了，建议重新导出一次</span>':''}</div>
+   <div style="margin:10px 0 2px;font-weight:600">🎯 正在进行的活动话题</div>
+   <div class="sub">每行一个，写上结束日期，过期后自动不用。AI 只在照片真的符合时才加。</div>
+   <textarea id="camp" rows="3" placeholder="2026-12-01 ~ 2027-02-28 滑雪笔记：#活动话题 #另一个话题">${esc(P.campaigns||'')}</textarea>
+   <div class="bar-row"><button id="campsave">保存活动</button></div>
+   ${N.length?`<div class="sub" style="margin-top:8px">中位数：曝光 ${mi} · 封面点击率 ${(mc*100).toFixed(1)}%。绿色 = 比中位数高三成以上。</div><div class="stwrap"><table class="stbl"><thead><tr><th>笔记</th><th>发布</th><th>曝光</th><th>点击率</th><th>点赞</th><th>收藏</th><th>评论</th><th>停留</th></tr></thead><tbody>${N.map(n=>`<tr><td>${esc(n.title||'（没有标题）')}</td><td>${esc(n.at)}</td><td class="${n.imp>mi*1.3?'hi':''}">${n.imp}</td><td class="${n.ctr>mc*1.3?'hi':''}">${(n.ctr*100).toFixed(1)}%</td><td>${n.likes}</td><td>${n.saves}</td><td>${n.comments}</td><td>${n.dur}s</td></tr>`).join('')}</tbody></table></div>`:''}
+  </details>`;}
+function bindStats(P){
+  const f=$('#stfile');if(!f)return;
+  $('#stimp').onclick=()=>f.click();
+  f.onchange=async()=>{const file=f.files[0];f.value='';if(!file)return;
+    const send=async force=>{const r=await fetch(`/api/stats-import?name=${encodeURIComponent(P.name)}${force?'&force=1':''}`,{method:'POST',body:file}),j=await r.json();if(!r.ok)throw new Error(j.error||'Import failed');return j;};
+    try{let r=await send(false);
+      if(r.confirm){if(!confirm(`这份表格里 ${r.total} 篇笔记，只有 ${r.hit} 篇像「${P.name}」的内容，可能是另一个账号的：\n\n${r.titles.join('\n')}\n\n还是要导入吗？`))return;r=await send(true);}
+      toast(`📈 新增 ${r.new} 篇，更新 ${r.updated} 篇`,4000);await openProject(P.name);}catch(e){toast(e.message,5000);}};
+  $('#campsave').onclick=()=>api('/api/project',{name:P.name,campaigns:$('#camp').value}).then(()=>{toast('活动已保存');openProject(P.name);}).catch(e=>toast(e.message));
+  $('#tagall').onclick=()=>{const out=new Set(P.posted.map(x=>x.suggestion)),n=P.suggestions.filter(x=>!out.has(x.id)&&(x.status==='queued'||x.status==='ready')&&(x.caption||x.title)).length;
+    if(!n){toast('还没有写好文案的组');return;}if(confirm(`让 AI 重新选 ${n} 组的标签吗？\n旧标签会留着，每组都可以用回去。大约几美分。`))runTags('');};}
+function runTags(id){api('/api/ai-tags',{name:PRJ.name,set:id}).then(a=>{toast('🏷 正在更新标签，可以继续做别的');watchJob(a);aiPoll();}).catch(e=>toast(e.message));}
 let AIJOB=null,JOBT=null,JUMPSET=null;
-const JOBNAME={retouch:'🪄 自动修图',rtchat:'🪄 修改',batch:'🔋 用完额度',card:'✨ 封面 & 信息卡文字',template:'🎨 模板',fill:'🧠 AI 补全',caption:'✍️ 文案',suggest:'🧠 AI 重新配组',analyze:'🔍 照片分析'};
+const JOBNAME={tags:'🏷 标签',retouch:'🪄 自动修图',rtchat:'🪄 修改',batch:'🔋 用完额度',card:'✨ 封面 & 信息卡文字',template:'🎨 模板',fill:'🧠 AI 补全',caption:'✍️ 文案',suggest:'🧠 AI 重新配组',analyze:'🔍 照片分析'};
 function watchJob(a){
   if(!a||!a.running)return;
   if(!AIJOB||AIJOB.job!==a.job){AIJOB={job:a.job,mode:a.mode,set:a.set,project:a.project};markBusy();}
@@ -6060,6 +6310,7 @@ async function pollJob(){
     :job.mode==='caption'?`${JOBNAME.caption} ready${cost}`
     :job.mode==='retouch'||job.mode==='rtchat'?a.step+cost
     :job.mode==='batch'?a.step
+    :job.mode==='tags'?a.step+cost
     :job.mode==='card'?`${JOBNAME.card} ready – check the yellow fields${cost}`
     :job.mode==='suggest'?`${JOBNAME.suggest} done – new sets in 🧠 AI 推荐${cost}`
     :`${JOBNAME[job.mode]||'AI'} done${cost}`;
@@ -6845,6 +7096,7 @@ function sug(s,kind){
   const capBtns=(has?'<button class="copy">Copy text</button>':'')+(AUTHOR||s.source==='author'||has?'':'<button class="write">✍️ Write caption (AI)</button>')+'<button class="txt" title="Write or edit the title and text yourself">✏️ 文案</button>';
   const ors=s.photos.map(p=>p.o||''),nh=ors.filter(o=>o==='h').length,nv=ors.filter(o=>o==='v').length,mixed=nh>0&&nv>0;
   const cap=`${fillNo(s.title,s.post_no)}\n\n${fillNo(s.caption,s.post_no)}\n\n${(s.tags||[]).join(' ')}`;
+  const tagrow=has&&(kind==='ready'||kind==='queued')?`<div class="sub tagrow">${s.tags_why?`🏷 ${esc(s.tags_why)} `:''}<button class="newtags" title="AI picks tags again from this post, your past results and running campaigns (text only, about a cent)">🏷 更新标签</button>${s.tags_prev?`<button class="oldtags" title="${esc(s.tags_prev.join(' '))}">↩︎ 用回旧标签</button>`:''}</div>`:'';
   const tagline=p=>p.tags&&p.tags.length?`<div class="sub">${p.tags.map(esc).join(' · ')}</div>`:'';
   const btns=kind==='roll'
     ?`<button class="like primary">✅ 满意 · 待修图发布</button><button class="dislike">👎 Not this</button>`
@@ -6861,7 +7113,7 @@ function sug(s,kind){
   return `<div class="sug${kind==='roll'?' roll':''}" data-id="${s.id}" data-kind="${kind}" data-rt="${rtState(s)}">
    <div class="simgs">${s.photos.map((p,i)=>`<figure draggable="${kind==='trash'?'false':'true'}" data-pid="${esc(p.id)}"><div class="fw"><img draggable="false" loading="lazy" data-sh="${esc(p.shoot)}" data-st="${esc(p.stem)}" data-id="${esc(p.id)}" src="${pthumb(p,'preview')}" title="Click: view this set large · Right-click: more">${rph[p.id]?`<span class="rtb${rph[p.id]==='ok'?' ok':''}" title="${rph[p.id]==='ok'?'自动修图已采用':'有自动修图版本，还没采用'}">🪄${rph[p.id]==='ok'?' ✓':''}</span>`:''}<button class="rm" data-rm="${esc(p.id)}" title="Remove from this set">✕</button>${mixed&&(p.o==='h'||p.o==='v')?`<span class="ori">${p.o==='h'?'横':'竖'}</span>`:''}${s.edit_state&&s.edit_state[p.id]?`<span class="est ${STATE_LBL[s.edit_state[p.id]][1]}">${STATE_LBL[s.edit_state[p.id]][0]}</span>`:''}${p.auto?`<button class="pin" data-pin="${esc(p.id)}" title="Added by 补全 – click to keep it when you 补全 again">补 · 📌 keep</button>`:''}</div><figcaption><b>${i+1}</b> ${esc(p.stem)} <span class="sub">${esc(p.shoot)}${p.picked?' · <span style="color:var(--pick)">picked</span>':''}${AUTHOR||p.score==null?'':` · ${p.score}/10${p.role?' · '+esc(p.role):''}`}</span>${p.subject&&kind==='roll'?`<div>${esc(p.subject)}</div>`:''}${kind==='roll'?tagline(p):''}${p.edit?`<div class="edit">✎ ${esc(p.edit)}</div>`:''}</figcaption></figure>`).join('')}</div>
    <div class="stxt">${rtag}${s.intent?`<div class="intent">「${esc(s.intent)}」</div>`:`<div class="theme">${kind==='roll'?(s.mode==='contrast'?'🎲 对比 · ':'🎲 ')+'':''}${s.q?'🔎 '+esc(s.q)+' · ':''}${esc(s.theme||'')}</div>`}${s.removed?`<div class="sub" style="color:var(--edit)">${s.removed} photo${s.removed>1?'s':''} already posted – removed from this set</div>`:''}${mixed&&kind!=='trash'?`<div class="owarn">⚠ 横竖混在一起（横 ${nh} · 竖 ${nv}）– 一组最好统一方向：✕ 剔除少数方向的，再 🔁 补全（只会补同方向的）</div>`:''}${s.why?`<div class="sub">${esc(s.why)}</div>`:''}
-    ${has?`<div class="cap">${esc(cap)}</div>`:''}
+    ${has?`<div class="cap">${esc(cap)}</div>${tagrow}`:''}
     <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">${btns}</div>
     <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">${edit}</div></div>
   </div>`;

@@ -23,7 +23,7 @@
 
 - 不删除、不移动、不改写原片，选片只做复制。
 - 没有服务器，没有账号，网页只有你这台电脑能打开。
-- **AI 功能是例外**：它通过你电脑上的 Claude Code 运行，会把缩小的照片预览和相关文字发给 Claude。大部分要你点了才运行；在系列项目里，打开页面会查询你的 Claude 用量，进入「成图」这一步会自动写一次封面文字。没有安装 Claude Code，就什么都不会发送。
+- **AI 功能是例外**：它通过你电脑上的 Claude Code 运行，会把缩小的照片预览和相关文字发给 Claude；如果你导入了小红书笔记数据，写文案、配组和选标签时也会发送其中的标题和数字。大部分要你点了才运行；在系列项目里，打开页面会查询你的 Claude 用量，进入「成图」这一步会自动写一次封面文字。没有安装 Claude Code，就什么都不会发送。
 - 选片和历史记录就存在这个文件夹里。删掉文件夹，记录也就没了，请自己备份。
 
 ### 开始使用
@@ -108,7 +108,7 @@ I'm a developer who takes photos. Every shoot leaves me with hundreds of RAW fil
 
 - Originals are never deleted, moved or changed. Picking only makes copies.
 - No server and no account. The page can only be opened on your own computer.
-- **AI features are the exception**: they run through Claude Code on your Mac and send reduced-size previews and related text to Claude. Most run only when you click them. In a series project, opening the page checks your Claude usage, and entering the final step (成图) writes the cover text once automatically. Without Claude Code installed, nothing is sent.
+- **AI features are the exception**: they run through Claude Code on your Mac and send reduced-size previews and related text to Claude. If you import your 小红书 (RedNote) post statistics, their titles and numbers are also sent when AI writes captions, groups photos or picks tags. Most run only when you click them. In a series project, opening the page checks your Claude usage, and entering the final step (成图) writes the cover text once automatically. Without Claude Code installed, nothing is sent.
 - Picks and history are stored in this folder. Delete the folder and they are gone, so keep a backup.
 
 ### Getting started
