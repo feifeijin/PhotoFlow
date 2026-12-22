@@ -1736,6 +1736,42 @@ def add_posted(proj, ids, url="", title="", suggestion=None):
                                "suggestion": suggestion})
 
 
+# ---- the post number inside the text. Stored as 「第N篇」/「N/101」, shown and exported with the real number,
+# so changing the number later changes the text too.
+def _no_total(pname):
+    m = re.search(r"\d+$", pname or "")
+    return m.group(0) if m else r"\d+"
+
+
+def fill_no(text, no, pname):
+    """第N篇 → 第17篇, N/101 → 17/101 (unchanged while there is no number)."""
+    text, no = str(text or ""), str(no or "").strip()
+    if not no:
+        return text
+    text = re.sub(r"(第\s*)[NnＮ](\s*篇)", lambda m: m.group(1) + no + m.group(2), text)
+    return re.sub(r"(?<![A-Za-z0-9])[NnＮ](\s*[/／]\s*%s(?!\d))" % _no_total(pname), lambda m: no + m.group(1), text)
+
+
+def keep_no(text, no, pname):
+    """The other way round, before saving: this post's own number becomes N again."""
+    text, no = str(text or ""), str(no or "").strip()
+    if not no:
+        return text
+    text = re.sub(r"(第\s*)%s(\s*篇)" % re.escape(no), r"\1N\2", text)
+    return re.sub(r"(?<![A-Za-z0-9/／.])%s(\s*[/／]\s*%s(?!\d))" % (re.escape(no), _no_total(pname)), r"N\1", text)
+
+
+def set_post_no(s, no, pname):
+    """Change a set's number. Text written before 2026-12-22 may hold the old number itself: turn it into N once."""
+    old, no = str(s.get("post_no") or ""), str(no or "").strip()[:10]
+    if old and old != no and not s.get("no_tpl"):
+        for k in ("title", "caption"):
+            s[k] = keep_no(s.get(k), old, pname)
+    if old != no:
+        s["no_tpl"] = True
+    s["post_no"] = no
+
+
 def with_edit_state(sets):
     if not any(x.get("status") in ("queued", "ready") for x in sets):
         return sets
@@ -2731,6 +2767,9 @@ def ai_caption(name, set_id, post_no=""):
                         x.update(theme=res.get("theme") or x.get("theme", ""), why=res.get("why") or x.get("why", ""),
                                  title=res.get("title", ""), caption=res.get("caption", ""), tags=res.get("tags", []),
                                  local=False, captioned=time.time())
+                        if post_no:
+                            set_post_no(x, post_no, pname)
+                        x["title"], x["caption"] = (keep_no(x[k], x.get("post_no"), pname) for k in ("title", "caption"))
                 pr[pname].setdefault("runs", []).append({"time": time.time(), "mode": "caption", "scored": 0,
                                                          "cost": round(AI["cost"], 4)})
                 save_projects(pr)
@@ -3254,6 +3293,7 @@ def export_set(name, set_id, platforms, post_no=""):
     platforms = [p for p in platforms if p in PLAT] or ["xhs", "ig"]
     rows = set_versions(proj, s)
     prefix = _post_prefix(pname, str(post_no).strip())
+    s = dict(s, title=fill_no(s.get("title"), post_no, pname), caption=fill_no(s.get("caption"), post_no, pname))
     title = (s.get("title") or s.get("theme") or "").replace("/", "-").strip()[:40]
     folder = os.path.join(DISTRIBUTE, ("%s %s" % (prefix, title)).strip() if post_no else
                           ("%s %s %s" % (time.strftime("%Y%m%d"), prefix, title)).strip())
@@ -3292,7 +3332,7 @@ def export_set(name, set_id, platforms, post_no=""):
             x.setdefault("exports", []).append({"time": time.time(), "folder": folder, "platforms": platforms,
                                                 "post_no": str(post_no)})
             if post_no:
-                x["post_no"] = str(post_no)
+                set_post_no(x, post_no, pname)
             save_projects(pr)
     if sys.platform == "darwin" and done:
         subprocess.Popen(["open", folder])
@@ -3481,7 +3521,7 @@ def card_content(name, set_id):
         secs["器材"] = gear_text(s["photos"])
     c["sections"] = secs
     c.setdefault("ai", {})
-    return {"content": c, "template": t, "project": pname, "set_title": s.get("title", ""), "set_theme": s.get("theme", ""),
+    return {"content": c, "template": t, "project": pname, "set_title": fill_no(s.get("title"), c.get("no"), pname), "set_theme": s.get("theme", ""),
             "ai_tried": bool(s.get("card_ai_t")), "status": s.get("status", ""),
             "renders": {k: bool(v and os.path.exists(v)) for k, v in (s.get("renders") or {}).items()}}
 
@@ -3499,8 +3539,7 @@ def save_card(name, set_id, content=None, template=None):
             ai = content.get("ai") if isinstance(content.get("ai"), dict) else (s.get("card") or {}).get("ai", {})
             keep["ai"] = {str(k): str(v)[:2000] for k, v in ai.items()}
             s["card"] = keep
-            if keep.get("no"):
-                s["post_no"] = str(keep["no"])
+            set_post_no(s, keep.get("no"), pname)
             s.pop("renders", None)  # content changed → old renders are stale
         if template is not None:
             cur = project_template(pname, proj)
@@ -3929,7 +3968,8 @@ def ai_card(name, set_id, fields=None, auto=False):
                         if cp:
                             c["cover_photo"] = cp["id"]
                     elif f == "caption" and str(res.get("caption") or "").strip():
-                        x.update(title=str(res.get("title", ""))[:60], caption=str(res["caption"]),
+                        no = c.get("no") or x.get("post_no")
+                        x.update(title=keep_no(str(res.get("title", ""))[:60], no, pname), caption=keep_no(res["caption"], no, pname),
                                  tags=[str(t) for t in (res.get("tags") or [])][:12], captioned=time.time())
                 x.pop("renders", None)
                 p2.setdefault("runs", []).append({"time": time.time(), "mode": "card", "scored": 0,
@@ -4020,6 +4060,9 @@ def set_text(name, set_id, body):
         for k, n in (("title", 60), ("caption", 4000), ("intent", 200)):
             if k in body:
                 s[k] = str(body[k] or "").strip()[:n]
+        for k in ("title", "caption"):
+            if k in body:
+                s[k] = keep_no(s[k], s.get("post_no"), pname)
         if "intent" in body and s.get("source") == "author":
             s["theme"] = s["intent"]
         if "tags" in body:
@@ -6185,7 +6228,7 @@ function drawVersions(el,id,d){
       b.textContent='Exporting photos…';
       const r=await api('/api/export-set',{name:PRJ.name,set:id,platforms:P,post_no:el.querySelector('#vno').value.trim()});
       toast(`Exported ${r.files} files${r.copied?` (${r.copied} copied as-is)`:''} → ${r.folder}${r.missing.length?` · missing: ${r.missing.length}`:''}`,6000);
-      reload(await api(`/api/versions?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(id)}`));}
+      const nv=await api(`/api/versions?name=${encodeURIComponent(PRJ.name)}&set=${encodeURIComponent(id)}`);syncNo(id,nv.set.post_no);reload(nv);}
     catch(e){toast(e.message);}
     b.disabled=false;b.textContent='📤 导出到发布文件夹';};
 }
@@ -6356,7 +6399,8 @@ async function loadCard(el,id,d){
       .catch(()=>{const m=box.querySelector('#c_msg');if(m)m.textContent='AI is busy with another job – press ✨ AI 帮我填 when it’s done.';});
 }
 function saveCard(id,withTemplate){if(!CARD)return Promise.resolve();
-  return api('/api/card-save',{name:PRJ.name,set:id,content:CARD.content,template:CARD.template}).catch(e=>toast(e.message));}
+  return api('/api/card-save',{name:PRJ.name,set:id,content:CARD.content,template:CARD.template}).then(r=>{syncNo(id,CARD&&CARD.content.no);return r;}).catch(e=>toast(e.message));}
+function syncNo(id,no){const s=PRJ&&PRJ.suggestions.find(x=>x.id===id);no=no||'';if(s&&(s.post_no||'')!==no)replaceSet(Object.assign({},s,{post_no:no}));}
 async function prepareCards(id,d,status){
   if(!CARD||!(CARD.template.cover.enabled||CARD.template.info.enabled))return;
   await saveCard(id,true);
@@ -6504,8 +6548,8 @@ function editText(id){
   el.style.display='flex';
   el.innerHTML=`<div class="pkbox tebox"><div class="bar-row"><b>✏️ 文案</b><span class="sub">你自己的话 · 导出时写进 小红书/…_caption.txt</span><button id="tex" style="margin-left:auto">Cancel</button><button id="tesave" class="primary">Save</button></div>
     ${s.source==='author'?`<label class="sub">这一篇想说的话</label><input id="te_int" value="${esc(s.intent||'')}">`:''}
-    <label class="sub">小红书标题 <span id="te_n"></span></label><input id="te_title" value="${esc(s.title||'')}" placeholder="≤20 字，不带编号">
-    <label class="sub">正文</label><textarea id="te_cap" rows="12">${esc(s.caption||'')}</textarea>
+    <label class="sub">小红书标题 <span id="te_n"></span></label><input id="te_title" value="${esc(fillNo(s.title,s.post_no))}" placeholder="≤20 字，不带编号">
+    <label class="sub">正文</label><textarea id="te_cap" rows="12">${esc(fillNo(s.caption,s.post_no))}</textarea>
     <label class="sub">标签</label><input id="te_tags" value="${esc((s.tags||[]).join(' '))}" placeholder="#湘南101 #江之岛 …"></div>`;
   const n=()=>{const v=[...el.querySelector('#te_title').value].length;el.querySelector('#te_n').textContent=`${v}/20`;el.querySelector('#te_n').style.color=v>20?'#ff8a65':'';};
   n();el.querySelector('#te_title').oninput=n;
@@ -6793,11 +6837,14 @@ function pickPost(P,pid){
   const list=P.posted.slice(0,15).map((x,i)=>`${i+1}. ${x.title||x.url||'(untitled)'} (${new Date(x.time*1000).toLocaleDateString()})`).join('\n');
   const n=prompt('Add to which post? Enter the number:\n'+list,'1');const x=P.posted[(+n||0)-1];if(!x)return;
   api('/api/project',{name:P.name,merge_into:x.time,ids:[pid]}).then(()=>{toast('Added to post');openProject(P.name);}).catch(e=>toast(e.message));}
+/* 「第N篇」/「N/101」 in the text shows the set's real number (same rule as fill_no on the server) */
+function fillNo(t,no){t=t||'';no=String(no||'').trim();if(!no)return t;const m=/\d+$/.exec(PRJ?PRJ.name:''),tot=m?m[0]:'\\d+';
+  return t.replace(/(第\s*)[NnＮ](\s*篇)/g,(x,a,b)=>a+no+b).replace(new RegExp('(^|[^A-Za-z0-9])[NnＮ](\\s*[/／]\\s*'+tot+'(?!\\d))','g'),(x,a,b)=>a+no+b);}
 function sug(s,kind){
   const has=!!(s.caption||s.title);
   const capBtns=(has?'<button class="copy">Copy text</button>':'')+(AUTHOR||s.source==='author'||has?'':'<button class="write">✍️ Write caption (AI)</button>')+'<button class="txt" title="Write or edit the title and text yourself">✏️ 文案</button>';
   const ors=s.photos.map(p=>p.o||''),nh=ors.filter(o=>o==='h').length,nv=ors.filter(o=>o==='v').length,mixed=nh>0&&nv>0;
-  const cap=`${s.title||''}\n\n${s.caption||''}\n\n${(s.tags||[]).join(' ')}`;
+  const cap=`${fillNo(s.title,s.post_no)}\n\n${fillNo(s.caption,s.post_no)}\n\n${(s.tags||[]).join(' ')}`;
   const tagline=p=>p.tags&&p.tags.length?`<div class="sub">${p.tags.map(esc).join(' · ')}</div>`:'';
   const btns=kind==='roll'
     ?`<button class="like primary">✅ 满意 · 待修图发布</button><button class="dislike">👎 Not this</button>`
